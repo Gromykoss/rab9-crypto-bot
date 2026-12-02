@@ -10,6 +10,7 @@
   4. **Расширение охвата** — новый `scripts/dex_trend_watch.py` + крон `57fa1667f754` (15 мин): витрины GeckoTerminal (тренды и новые пулы Solana) с жёсткими порогами (тренды: ликв ≥$150 тыс., объём 24ч ≥$1 млн, сделок ≥1500, возраст ≥2 ч; новые пулы: возраст ≤24 ч, ликв ≥$60 тыс., объём ≥$300 тыс.), дедуп 24 ч, резерв слотов под новые пулы, не чаще сообщения в час. Живой прогон отдал 5 записей (TRUMP, CLAUDIA, STONK, ZEC, JOB).
 - **Проверка:** 210 тестов pytest зелёные (45 новых: 13 `test_burnie_price_watch.py`, 11 `test_x_announce_watch.py`, 12 `test_dex_trend_watch.py`, 9 в `test_token_watch.py`); живой прогон каждого контура; крон-джобы обновлены/созданы. Спецификация: spec_drift_log (строка 01:14), ops-runtime без scenario-карточек — WHITELIST `check_scenario_map.py` дополнен.
 - **Что НЕ трогали:** торговлю, analyzer/msf_http/cabal_detector/sink, контур доставки `433a2c592e05` и его гейты, sentiment/accum-контуры BURNIE, пороги скоринга, спеки FROZEN, systemd.
+- **23:25 UTC — GROKSIE снят с наблюдения** (прямое указание владельца: «groksie убери из наблюдения»): убран из `VOLUME_WATCH` (ранний сигнал по объёму) и из `ACCOUNTS` X-вотча анонсов, поправлены докстринги `token_watch`/`dex_trend_watch`, имена кронов `b4b6d759bcb1` и `a096f1edfff6` больше не содержат GROKSIE; ключи GROKSIE вычищены из журналов состояния (`data/token_watch_state.json`, `data/x_announce_state.json`; бэкапы `.bak-groksie-20261202`). CLAUDIA и BURNIE наблюдение продолжают. Проверка: 210 тестов зелёные, живой прогон обоих контуров через шимы — rc=0, тишина.
 
 ## 24.09.2026 — 60-й день без MSF-сигналов
 
@@ -996,3 +997,4 @@ n8n-вебхук перестал передавать сигналы из Ме�
 - **24.11.2026 14:41** — chore(spec-drift): write back SHA dcdc5a3 + правка времени записи CHRONOLOGY (`ceb796c`)
 - **24.11.2026 14:41** — chore: CHRONOLOGY auto-append (лог коммитов) (`79e6f14`)
 - **02.12.2026 01:17** — watch: закрыт класс опоздавших алертов (4 контура, «делай все 4») (`0b28a20`)
+- **02.12.2026 01:18** — chore(spec-drift): write back SHA 0b28a20 (`47dcf86`)

@@ -27,7 +27,8 @@
        • ПАРА ВНЕ РАСЧЁТА     — один раз на адрес пары: экзотическая котировка
                                  с «ликвидностью» ≥ 5× от чистых пар (спуф-витрина)
   3b) РАННИЙ СИГНАЛ ПО ОБЪЁМУ (VOLUME_WATCH, 02.12.2026, решение владельца):
-     для наблюдаемых токенов (CLAUDIA, BURNIE, GROKSIE) — 5-минутные свечи
+     для наблюдаемых токенов (CLAUDIA, BURNIE; GROKSIE снят 02.12 по указанию
+     владельца) — 5-минутные свечи
      GeckoTerminal по главному пулу: объём последней ЗАКРЫТОЙ свечи ≥ 10× медианы
      суток при почти плоской цене (|Δ| ≤ 10%) → алерт «объём растёт раньше цены».
      Причина: цена — самый поздний индикатор. 01.12 CLAUDIA сделала +178% внутри
@@ -98,7 +99,6 @@ RPC_URL = "https://api.mainnet-beta.solana.com"
 VOLUME_WATCH = [
     {"symbol": "CLAUDIA", "mint": "2j5SaS7xy776qCBpyPQbZjyQSAtKiFgrwjfErthnW2ZM"},
     {"symbol": "BURNIE", "mint": "CGEDT9QZDvvH5GmVkWJH2BXiMJqMJySC9ihWyr7Spump"},
-    {"symbol": "GROKSIE", "mint": "5jjJWZfTTaZtG74zSpiEZbMBHNM2jieHEXM2UZvapump"},
 ]
 GT_OHLCV_5M = ("https://api.geckoterminal.com/api/v2/networks/solana/pools/"
                "%s/ohlcv/minute?limit=300&aggregate=5")
