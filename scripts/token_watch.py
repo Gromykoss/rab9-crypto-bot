@@ -26,6 +26,13 @@
                                  признак кабала: 08.11 по CLAUDIA был CABAL_EXPLOSION)
        • ПАРА ВНЕ РАСЧЁТА     — один раз на адрес пары: экзотическая котировка
                                  с «ликвидностью» ≥ 5× от чистых пар (спуф-витрина)
+  3b) РАННИЙ СИГНАЛ ПО ОБЪЁМУ (VOLUME_WATCH, 02.12.2026, решение владельца):
+     для наблюдаемых токенов (CLAUDIA, BURNIE, GROKSIE) — 5-минутные свечи
+     GeckoTerminal по главному пулу: объём последней ЗАКРЫТОЙ свечи ≥ 10× медианы
+     суток при почти плоской цене (|Δ| ≤ 10%) → алерт «объём растёт раньше цены».
+     Причина: цена — самый поздний индикатор. 01.12 CLAUDIA сделала +178% внутри
+     одного 5-мин окна между тиками 18:08 и 18:23, а объём был ×21 к медиане уже
+     в 18:05 при цене +6% — этот сигнал и ловим. Тик контура — раз в 5 минут.
      Санити-гейт (19.11): скачок цены больше ×10 между тиками — аномалия источника,
      а не рынок: алерт не отправляем, а тики с битой оценкой вычищаем из истории,
      иначе следующие 24 ч сыпались бы ложные «падение цены» и «слив ликвидности».
@@ -86,6 +93,22 @@ DIGEST_TREND_PCT = 15.0    # заметное суточное движение 
 BISHKEK = timezone(timedelta(hours=5))
 DEX_HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) RAB9/1.0"}
 RPC_URL = "https://api.mainnet-beta.solana.com"
+
+# ── ранний сигнал по объёму (3b, 02.12.2026) ─────────────────────────────────
+VOLUME_WATCH = [
+    {"symbol": "CLAUDIA", "mint": "2j5SaS7xy776qCBpyPQbZjyQSAtKiFgrwjfErthnW2ZM"},
+    {"symbol": "BURNIE", "mint": "CGEDT9QZDvvH5GmVkWJH2BXiMJqMJySC9ihWyr7Spump"},
+    {"symbol": "GROKSIE", "mint": "5jjJWZfTTaZtG74zSpiEZbMBHNM2jieHEXM2UZvapump"},
+]
+GT_OHLCV_5M = ("https://api.geckoterminal.com/api/v2/networks/solana/pools/"
+               "%s/ohlcv/minute?limit=300&aggregate=5")
+VOL_BURST_X = 10.0            # во столько раз объём свечи больше медианы суток
+VOL_BURST_FLAT_PCT = 10.0     # при таком движении цены свеча считается «плоской»
+VOL_BURST_COOLDOWN_MIN = 60   # антиспам на токен
+VOL_BURST_MAX_PER_RUN = 2     # не больше двух ранних сигналов за тик
+VOL_LOOKBACK = 288            # сутки 5-мин свечей
+VOL_MIN_CANDLES = 12          # меньше — статистики нет, молчим
+SNAPSHOT_KEEP = 600           # ~50 ч истории при тике раз в 5 мин
 
 
 # ── окружение и доставка ─────────────────────────────────────────────────────
@@ -223,6 +246,8 @@ def fetch_dex(mint: str) -> dict:
             } if top else None),
             "dexes": len({p.get("dexId") for p in pairs}),
             "pool_url": best.get("url") or (base[0].get("url") if base else None),
+            # адрес главного пула нужен контуру раннего сигнала по объёму (GeckoTerminal)
+            "pool_address": best.get("pairAddress") or "",
         })
     except Exception:  # noqa: BLE001 — DexScreener недоступен: тишина, не спамим
         pass
@@ -319,7 +344,7 @@ def ratio_tag(r):
 
 
 # ── алерты ───────────────────────────────────────────────────────────────────
-def can_alert(tstate: dict, kind: str) -> bool:
+def can_alert(tstate: dict, kind: str, cooldown_min: float | None = None) -> bool:
     last = (tstate.get("last_alert") or {}).get(kind)
     if not last:
         return True
@@ -327,7 +352,8 @@ def can_alert(tstate: dict, kind: str) -> bool:
         ts = datetime.fromisoformat(last)
     except ValueError:
         return True
-    return (datetime.now(timezone.utc) - ts) >= timedelta(minutes=ALERT_COOLDOWN_MIN)
+    minutes = ALERT_COOLDOWN_MIN if cooldown_min is None else cooldown_min
+    return (datetime.now(timezone.utc) - ts) >= timedelta(minutes=minutes)
 
 
 def mark_alert(tstate: dict, kind: str) -> None:
@@ -580,11 +606,97 @@ def handle_token(cfg: dict, state: dict) -> list:
     ts["last_liq"] = liq
     snaps.append({"ts": now.isoformat(), "price": price, "liq": liq,
                   "vol24": vol24, "pairs": dex["pairs"]})
-    ts["snapshots"] = snaps[-120:]  # ~30 ч при тике раз в 15 мин
+    ts["snapshots"] = snaps[-SNAPSHOT_KEEP:]  # ~50 ч при тике раз в 5 мин
     return msgs
 
 
+# ── ранний сигнал по объёму (3b, 02.12.2026) ─────────────────────────────────
+def fetch_5m_candles(pool: str) -> list:
+    """Закрытые 5-мин свечи пула: [(ts, close, volume), ...] по времени вперёд.
+
+    Последняя свеча в ответе GeckoTerminal ещё не закрыта — её отбрасываем
+    в volume_burst_signal, чтобы не сравнивать неполный объём с медианой суток.
+    """
+    try:
+        data = _get_json(GT_OHLCV_5M % pool)
+        raw = ((data.get("data") or {}).get("attributes") or {}).get("ohlcv_list") or []
+    except Exception:  # noqa: BLE001 — витрина недоступна: тишина
+        return []
+    out = []
+    for c in raw:
+        try:
+            out.append((int(c[0]), _f(c[4]), _f(c[5])))
+        except (IndexError, TypeError, ValueError):
+            continue
+    out.sort(key=lambda r: r[0])
+    return out
+
+
+def volume_burst_signal(candles: list, lookback: int = VOL_LOOKBACK,
+                        burst_x: float = VOL_BURST_X,
+                        flat_pct: float = VOL_BURST_FLAT_PCT) -> dict | None:
+    """Ранний сигнал: объём закрытой 5-мин свечи ≥ burst_x × медианы суток при плоской цене.
+
+    Чистая функция (никаких сетевых вызовов) — проверяется юнит-тестами.
+    Возвращает детали сигнала или None.
+    """
+    if len(candles) < VOL_MIN_CANDLES + 1:
+        return None
+    closed = candles[:-1]                     # последняя свеча ещё не закрыта
+    last, prev = closed[-1], closed[-2]
+    vols = [v for _, _, v in closed[-lookback:] if v > 0]
+    if len(vols) < VOL_MIN_CANDLES:
+        return None
+    med = _median(vols)
+    if med <= 0 or last[2] < burst_x * med:
+        return None
+    chg = (last[1] - prev[1]) / prev[1] * 100.0 if prev[1] else 0.0
+    if abs(chg) > flat_pct:
+        return None
+    return {"ts": last[0], "close": last[1], "vol": last[2], "median": med,
+            "x": last[2] / med, "chg_pct": chg}
+
+
+def _x_times(x: float) -> str:
+    """«в 12 раз» / «в 3 раза» — согласование числа с существительным."""
+    n = int(round(x))
+    tail = "раза" if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else "раз"
+    return "в %d %s" % (n, tail)
+
+
+def handle_volume_burst(cfg: dict, state: dict) -> list:
+    """Один токен VOLUME_WATCH: ищем всплеск объёма до движения цены."""
+    mint = cfg["mint"]
+    ts = state.setdefault("volume_watch", {}).setdefault(mint, {"last_alert": {}})
+    dex = fetch_dex(mint)
+    if not dex.get("ok"):
+        return []
+    pool = ts.get("pool") or dex.get("pool_address")
+    if not pool:
+        return []
+    ts["pool"] = pool
+    sig = volume_burst_signal(fetch_5m_candles(pool))
+    if not sig or not can_alert(ts, "vol_burst", VOL_BURST_COOLDOWN_MIN):
+        return []
+    mark_alert(ts, "vol_burst")
+    stamp = now_bk().strftime("%d.%m %H:%M")
+    return [
+        "⚡ РАННИЙ СИГНАЛ ОБЪЁМА: %s\n"
+        "📊 Объём за 5 мин: %s — %s выше медианы суток (%s)\n"
+        "💵 Цена пока почти не сдвинулась: %s (%+.1f%% за 5 мин)\n"
+        "💰 Капитализация: %s | Ликвидность: %s | Объём 24ч: %s\n"
+        "🔎 Что это значит: объём растёт раньше цены — обычно это первый сигнал "
+        "разгона (реже — подготовка к сливу: сторону покажут следующие минуты).\n"
+        "🔗 %s\n"
+        "⏱ %s Бишкек"
+        % (cfg["symbol"], fu(sig["vol"]), _x_times(sig["x"]), fu(sig["median"]),
+           fp(sig["close"]), sig["chg_pct"], fu(dex.get("mc")), fu(dex.get("liq")),
+           fu(dex.get("vol24")), dex.get("pool_url") or "н/д", stamp)
+    ]
+
+
 def maybe_digest(cfg: dict, state: dict) -> list:
+
     """Короткая суточная сводка в 04:00 UTC (09:00 Бишкек)."""
     mint = cfg["mint"]
     ts = state.setdefault("tokens", {}).setdefault(mint, {})
@@ -638,6 +750,17 @@ def main() -> int:
             out.extend(maybe_digest(cfg, state))
         except Exception as exc:  # noqa: BLE001 — один токен не должен ломать остальные
             print("%s: %s" % (cfg.get("symbol"), exc), file=sys.stderr)
+    bursts: list = []
+    for cfg in VOLUME_WATCH:
+        try:
+            bursts.extend(handle_volume_burst(cfg, state))
+        except Exception as exc:  # noqa: BLE001 — один токен не должен ломать остальные
+            print("%s: %s" % (cfg.get("symbol"), exc), file=sys.stderr)
+    if len(bursts) > VOL_BURST_MAX_PER_RUN:
+        print("ранних сигналов объёма %d — отправляю первые %d из них"
+              % (len(bursts), VOL_BURST_MAX_PER_RUN), file=sys.stderr)
+        bursts = bursts[:VOL_BURST_MAX_PER_RUN]
+    out.extend(bursts)
     if not save_state(state):
         print("сообщения подавлены: состояние не удалось сохранить", file=sys.stderr)
         return 1

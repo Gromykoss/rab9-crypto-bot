@@ -124,6 +124,15 @@ WHITELIST = (
     # ничего не меняет и не принадлежит scenario-домену (юнит-тесты офлайн)
     "scripts/gate_report.py",
     "tests/test_gate_report.py",
+    # 02.12 прямое указание владельца «делай все 4» (закрыть класс опоздавших алертов):
+    # ops-скрипты раннего сигнала и расширения охвата — рантайм кронов без scenario-карточек,
+    # поведение покрыто офлайн-юнит-тестами (сеть/витрины замоканы)
+    "burnie_price_watch.py",
+    "tests/test_burnie_price_watch.py",
+    "scripts/x_announce_watch.py",
+    "tests/test_x_announce_watch.py",
+    "scripts/dex_trend_watch.py",
+    "tests/test_dex_trend_watch.py",
 )
 
 
