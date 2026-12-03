@@ -454,6 +454,7 @@ def test_handle_volume_alerts_prefers_ignition(monkeypatch):
     })
     monkeypatch.setattr(token_watch, "fetch_5m_candles",
                         lambda pool: candles(tail=JOB_1930_2005))
+    monkeypatch.setattr(token_watch, "fetch_pool_trades", lambda pool: [])
     state = {}
     msgs = token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], state)
     assert len(msgs) == 1
@@ -471,6 +472,7 @@ def test_handle_volume_alerts_reports_quiet_accum(monkeypatch):
     })
     monkeypatch.setattr(token_watch, "fetch_5m_candles",
                         lambda pool: candles(flat_price=0.003713, tail=QUIET_TAIL))
+    monkeypatch.setattr(token_watch, "fetch_pool_trades", lambda pool: [])
     msgs = token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], {})
     assert len(msgs) == 1
     assert "ТИХИЙ НАБОР: CLAUDIA" in msgs[0]
@@ -493,6 +495,8 @@ def test_main_caps_volume_alerts(monkeypatch, tmp_path, capsys):
     })
     monkeypatch.setattr(token_watch, "fetch_5m_candles",
                         lambda pool: candles(tail=JOB_1930_2005))
+
+    monkeypatch.setattr(token_watch, "fetch_pool_trades", lambda pool: [])
 
     assert token_watch.main() == 0
     captured = capsys.readouterr()
@@ -562,3 +566,81 @@ def test_young_token_does_not_claim_24h_history(monkeypatch):
     assert "за 55 мин" in text, text
     assert "сутки назад" not in text, text
     assert "От суточного максимума" not in text, text
+
+
+# ── бот-ферма: накрутка объёма (03.12.2026, разбор MARS) ─────────────────────
+# MARS: 300 сделок за 70 с, 76 кошельков, 96% из них повторяются через минуту,
+# 98% сделок дешевле $1, боты держат 0 токенов. Розница так не торгует.
+def ring_trades(n=300, span_s=70.0, wallets=76, dust_pct=98, start=1_796_284_800):
+    out = []
+    for i in range(n):
+        moment = datetime.fromtimestamp(start + i * span_s / n, timezone.utc)
+        usd = 0.05 if (i % 100) < dust_pct else 50.0
+        out.append((moment.strftime("%Y-%m-%dT%H:%M:%S.000Z"), "W%03d" % (i % wallets), usd, "buy"))
+    return out
+
+
+def test_farm_signature_flags_bot_ring():
+    sig = token_watch.farm_signature(ring_trades())
+    assert sig["ok"] is True
+    assert sig["flagged"] is True
+    assert sig["n"] == 300
+    assert sig["tps"] > 4.0                 # 300 сделок за 70 секунд
+    assert sig["dust_pct"] >= 90.0          # почти всё — пыль
+    assert len(sig["wallets"]) == 76
+
+
+def test_farm_signature_ignores_slow_trading():
+    # те же 300 сделок, но за 10 минут — 0,5/с: это уже похоже на живой рынок
+    sig = token_watch.farm_signature(ring_trades(span_s=600.0))
+    assert sig["ok"] is True
+    assert sig["flagged"] is False
+
+
+def test_farm_signature_ignores_normal_trade_sizes():
+    sig = token_watch.farm_signature(ring_trades(dust_pct=10))
+    assert sig["flagged"] is False
+
+
+def test_farm_signature_uses_wallet_overlap():
+    same = ["W%03d" % i for i in range(76)]
+    other = ["X%03d" % i for i in range(76)]
+    assert token_watch.farm_signature(ring_trades(), same)["flagged"] is True
+    sig = token_watch.farm_signature(ring_trades(), other)
+    assert sig["overlap_pct"] == 0.0
+    assert sig["flagged"] is False
+
+
+def test_farm_signature_needs_enough_trades():
+    sig = token_watch.farm_signature(ring_trades(n=40))
+    assert sig["ok"] is False
+
+
+def test_handle_volume_alerts_reports_bot_farm(monkeypatch):
+    monkeypatch.setattr(token_watch, "fetch_dex", lambda mint: {
+        **dex_data(), "pool_address": "POOL3",
+    })
+    monkeypatch.setattr(token_watch, "fetch_5m_candles", lambda pool: candles())
+    monkeypatch.setattr(token_watch, "fetch_pool_trades", lambda pool: ring_trades())
+    state = {}
+
+    msgs = token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], state)
+    assert len(msgs) == 1
+    assert "БОТ-ФЕРМА: CLAUDIA" in msgs[0]
+    assert "в секунду" in msgs[0]
+    assert "дешевле $1" in msgs[0]
+    assert "Не вход" in msgs[0]
+    # состояние запомнило кошельков — следующий тик сравнит их
+    farm = state["volume_watch"][token_watch.VOLUME_WATCH[0]["mint"]]["farm"]
+    assert farm["n"] == 300 and len(farm["wallets"]) == 76
+    # повторный тик в пределах 12 ч — тишина
+    assert token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], state) == []
+
+
+def test_handle_volume_alerts_is_silent_without_trade_data(monkeypatch):
+    monkeypatch.setattr(token_watch, "fetch_dex", lambda mint: {
+        **dex_data(), "pool_address": "POOL4",
+    })
+    monkeypatch.setattr(token_watch, "fetch_5m_candles", lambda pool: candles())
+    monkeypatch.setattr(token_watch, "fetch_pool_trades", lambda pool: [])
+    assert token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], {}) == []

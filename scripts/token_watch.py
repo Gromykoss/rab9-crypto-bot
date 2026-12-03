@@ -134,6 +134,8 @@ VOLUME_WATCH = [
 ]
 GT_OHLCV_5M = ("https://api.geckoterminal.com/api/v2/networks/solana/pools/"
                "%s/ohlcv/minute?limit=300&aggregate=5")
+# Последние сделки пула — до 300 записей. Нужны для детектора накрутки объёма.
+GT_TRADES = "https://api.geckoterminal.com/api/v2/networks/solana/pools/%s/trades"
 # Запал: объём резко выше обычного И цена уже пошла. Порог = max(VOL_IGNITE_X ×
 # медианы, VOL_IGNITE_P95_K × p95) — калибровка по самому токену: у ликвидного
 # CLAUDIA медиана шумит сильнее, поэтому абсолютный ×3 там давал бы вдвое больше
@@ -163,6 +165,16 @@ VOL_MIN_USD = 2_000.0         # минимум объёма на сигнал (5
 VOL_LOOKBACK = 288            # сутки 5-мин свечей
 VOL_MIN_CANDLES = 12          # меньше — статистики нет, молчим
 SNAPSHOT_KEEP = 600           # ~50 ч истории при тике раз в 5 мин
+
+# ── бот-ферма: накрутка объёма (03.12.2026, разбор MARS) ─────────────────────
+# MARS: 300 сделок за 70 с одними и теми же 76 кошельками, 98% сделок дешевле
+# $1, боты держат 0 токенов. Пороги — по этому замеру с запасом вниз.
+FARM_MIN_TRADES = 100         # меньше сделок в срезе — статистики нет
+FARM_MIN_TPS = 1.0            # сделок в секунду: живая розница столько не даёт
+FARM_DUST_PCT = 60.0          # доля сделок дешевле $1
+FARM_OVERLAP_PCT = 50.0       # повторяемость кошельков от прошлого тика
+FARM_COOLDOWN_MIN = 720       # 12 ч на токен
+FARM_WALLETS_KEEP = 200       # сколько адресов помним для сравнения
 
 
 # ── окружение и доставка ─────────────────────────────────────────────────────
@@ -731,6 +743,61 @@ def fetch_5m_candles(pool: str) -> list:
     return out
 
 
+def fetch_pool_trades(pool: str) -> list:
+    """Последние сделки пула: [(время_utc, кошелёк, usd, kind), ...].
+
+    GeckoTerminal отдаёт до 300 последних сделок — этого хватает, чтобы увидеть
+    скорость и «пыль» бот-фермы. Витрина недоступна — пустой список, тишина.
+    """
+    try:
+        data = _get_json(GT_TRADES % pool)
+    except Exception:  # noqa: BLE001 — витрина недоступна: тишина
+        return []
+    out = []
+    for item in (data.get("data") or []):
+        attrs = (item or {}).get("attributes") or {}
+        ts, wallet = attrs.get("block_timestamp"), attrs.get("tx_from_address")
+        if not ts or not wallet:
+            continue
+        out.append((ts, wallet, _f(attrs.get("volume_in_usd")), attrs.get("kind") or ""))
+    return out
+
+
+def _epoch(iso: str) -> float:
+    """ISO-время GeckoTerminal в секунды; битая строка — 0."""
+    try:
+        return datetime.fromisoformat(str(iso).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def farm_signature(trades: list, prev_wallets=None) -> dict:
+    """Признаки накрутки объёма: скорость сделок, «пыль» и повторяемость кошельков.
+
+    Розница не делает сотни сделок за минуту одними и теми же кошельками и не
+    платит меньше доллара за сделку — это работа бота. Флаг ставится, только
+    когда совпали все три признака; повторяемость проверяется, если есть с чем
+    сравнить (первый тик её не знает — тогда решают скорость и пыль).
+    """
+    n = len(trades)
+    if n < FARM_MIN_TRADES:
+        return {"ok": False, "n": n}
+    stamps = [_epoch(t[0]) for t in trades]
+    span = max(1.0, max(stamps) - min(stamps))
+    tps = n / span
+    dust_pct = sum(1 for t in trades if t[2] < 1.0) / n * 100.0
+    wallets = {t[1] for t in trades}
+    overlap_pct = None
+    if prev_wallets:
+        prev = set(prev_wallets)
+        overlap_pct = len(wallets & prev) / len(wallets) * 100.0 if wallets else 0.0
+    flagged = (tps >= FARM_MIN_TPS and dust_pct >= FARM_DUST_PCT
+               and (overlap_pct is None or overlap_pct >= FARM_OVERLAP_PCT))
+    return {"ok": True, "n": n, "span_s": span, "tps": tps, "dust_pct": dust_pct,
+            "overlap_pct": overlap_pct, "wallets": sorted(wallets)[:FARM_WALLETS_KEEP],
+            "flagged": flagged}
+
+
 def _percentile(values, pct: float) -> float:
     """Перцентиль по положительным значениям (линейная интерполяция)."""
     vals = sorted(v for v in values if v > 0)
@@ -842,11 +909,35 @@ def handle_volume_alerts(cfg: dict, state: dict) -> list:
         fu(dex.get("mc")), fu(dex.get("liq")), fu(dex.get("vol24")))
     link = "🔗 %s\n⏱ %s Бишкек" % (dex.get("pool_url") or "н/д", stamp)
 
+    # Бот-ферма: накрутка объёма и счётчика сделок (разбор MARS 03.12.2026).
+    lead = []
+    farm = farm_signature(fetch_pool_trades(pool), (ts.get("farm") or {}).get("wallets"))
+    if farm.get("ok"):
+        ts["farm"] = {"t": now_bk().isoformat(), "n": farm["n"],
+                      "tps": round(farm["tps"], 2), "dust_pct": round(farm["dust_pct"], 1),
+                      "overlap_pct": (round(farm["overlap_pct"], 1)
+                                      if farm["overlap_pct"] is not None else None),
+                      "wallets": farm["wallets"]}
+        if farm["flagged"] and can_alert(ts, "farm", FARM_COOLDOWN_MIN):
+            mark_alert(ts, "farm")
+            overlap_line = ("🔁 %.0f%% кошельков те же, что в прошлом замере\n" % farm["overlap_pct"]
+                            if farm["overlap_pct"] is not None else "")
+            lead.append(
+                "🤖 БОТ-ФЕРМА: %s\n"
+                "📊 %d сделок за %.0f с — %.1f в секунду\n"
+                "💸 %.0f%% сделок дешевле $1, кошельков в срезе: %d\n"
+                "%s"
+                "📌 Это накрутка объёма: цена может двигаться на пустом месте. Не вход.\n"
+                "%s"
+                "%s"
+                % (cfg["symbol"], farm["n"], farm["span_s"], farm["tps"],
+                   farm["dust_pct"], len(farm["wallets"]), overlap_line, money, link))
+
     ign = ignition_signal(candles)
     if ign and can_alert(ts, "ignite", VOL_IGNITE_COOLDOWN_MIN):
         mark_alert(ts, "ignite")
         mark_alert(ts, "quiet")     # после запала «тихий набор» уже не актуален
-        return [
+        return lead + [
             "🚀 ЗАПАЛ: %s\n"
             "📊 5 мин: объём %s — %s выше медианы суток (%s), цена уже пошла\n"
             "💵 Свеча %+.1f%%, цена %s\n"
@@ -861,7 +952,7 @@ def handle_volume_alerts(cfg: dict, state: dict) -> list:
     quiet = quiet_accum_signal(candles)
     if quiet and can_alert(ts, "quiet", VOL_QUIET_COOLDOWN_MIN):
         mark_alert(ts, "quiet")
-        return [
+        return lead + [
             "🤫 ТИХИЙ НАБОР: %s\n"
             "📈 +%.1f%% за 30 минут при объёме %.1f× медианы суток (%s) — рост без вспышки\n"
             "💵 Цена %s\n"
@@ -877,7 +968,7 @@ def handle_volume_alerts(cfg: dict, state: dict) -> list:
         mark_alert(ts, "anomaly")
         hint = ("объём при падении — похоже на разгрузку/слив"
                 if anom["chg_pct"] < 0 else "объём растёт вместе с ценой")
-        return [
+        return lead + [
             "⚡ АНОМАЛИЯ ОБЪЁМА: %s\n"
             "📊 5 мин: %s — %s выше медианы суток (%s)\n"
             "💵 Цена %s (%+.1f%% за 5 мин): %s\n"
@@ -887,7 +978,7 @@ def handle_volume_alerts(cfg: dict, state: dict) -> list:
             % (cfg["symbol"], fu(anom["vol"]), _x_times(anom["x"]), fu(anom["median"]),
                fp(anom["close"]), anom["chg_pct"], hint, money, link)
         ]
-    return []
+    return lead
 
 
 def maybe_digest(cfg: dict, state: dict) -> list:
