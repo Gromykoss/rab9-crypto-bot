@@ -18,7 +18,7 @@ SPEC.loader.exec_module(dtw)
 
 
 def gt(name, address, age_h=5.0, liq=200_000.0, vol=1_500_000.0, txns=2_000,
-       mc=5_000_000.0, chg=25.0, traders=None):
+       mc=1_500_000.0, chg=25.0, traders=None):
     created = datetime.now(timezone.utc) - timedelta(hours=age_h)
     tx = {"buys": txns // 2, "sells": txns - txns // 2}
     if traders is not None:
@@ -56,11 +56,17 @@ def test_trending_filters_require_real_money():
     good = dtw.pool_row(gt("AAA / SOL", "pool1"), now)
     assert dtw.accept_trending(good)
 
-    thin = dtw.pool_row(gt("BBB / SOL", "pool2", liq=149_000.0), now)
+    thin = dtw.pool_row(gt("BBB / SOL", "pool2", liq=59_000.0), now)
     assert not dtw.accept_trending(thin)
 
-    quiet = dtw.pool_row(gt("CCC / SOL", "pool3", vol=999_000.0), now)
+    quiet = dtw.pool_row(gt("CCC / SOL", "pool3", vol=299_000.0), now)
     assert not dtw.accept_trending(quiet)
+
+    # малая капа с живой ликвидностью $70 тыс. и объёмом $1,2 млн проходит —
+    # пороги опущены 03.12 вместе с потолком капы $3 млн
+    small_cap = dtw.pool_row(gt("W / SOL", "pool6", mc=620_000.0, liq=70_000.0,
+                                vol=1_200_000.0, txns=8_100), now)
+    assert dtw.accept_trending(small_cap)
 
     illiquid_trades = dtw.pool_row(gt("DDD / SOL", "pool4", txns=1_499), now)
     assert not dtw.accept_trending(illiquid_trades)
@@ -237,3 +243,73 @@ def test_main_is_silent_when_venues_are_down(monkeypatch, tmp_path, capsys):
     assert dtw.main() == 0
     captured = capsys.readouterr()
     assert captured.out == "" and "недоступна" in captured.err
+
+# ── потолок капитализации (указание владельца 03.12.2026: «не выше 3 млн») ───
+def test_cap_above_three_million_is_rejected():
+    now = datetime.now(timezone.utc)
+    # ровно 3 000 000 — граница включительно, проходит
+    edge = dtw.pool_row(gt("EDGE / SOL", "cap1", mc=3_000_000.0), now)
+    assert dtw.accept_trending(edge)
+    # SI ($18 млн) и Bonk ($186 млн) из сводки 03.12 — больше не проходят
+    si = dtw.pool_row(gt("SI / SOL", "cap2", mc=18_010_000.0), now)
+    bonk = dtw.pool_row(gt("Bonk / SOL", "cap3", mc=186_460_000.0), now)
+    assert not dtw.accept_trending(si)
+    assert not dtw.accept_trending(bonk)
+
+
+def test_cap_above_three_million_is_rejected_for_new_pools():
+    now = datetime.now(timezone.utc)
+    new_big = dtw.pool_row(gt("NB / SOL", "cap4", age_h=1.0, mc=4_200_000.0,
+                              liq=100_000.0, vol=400_000.0, txns=120, traders=45), now)
+    assert not dtw.accept_new(new_big)
+
+
+def test_cap_unknown_is_rejected():
+    # без market_cap/fdv условие «не выше 3 млн» проверить нельзя — не показываем
+    row = dtw.pool_row(gt("X / SOL", "cap5", mc=0.0), datetime.now(timezone.utc))
+    assert row["mc"] == 0.0
+    assert not dtw.accept_trending(row)
+    assert not dtw.accept_new(row)
+
+
+# ── капа нового пула: GeckoTerminal не отдаёт, добираем DexScreener ──────────
+def _new_pool_row(address, mc=0.0):
+    return gt("NB / SOL", address, age_h=2.0, mc=mc, liq=100_000.0,
+              vol=400_000.0, txns=200, traders=50)
+
+
+def test_new_pool_cap_resolved_via_dexscreener(monkeypatch):
+    calls = []
+
+    def fake_json(url, timeout=25):
+        calls.append(url)
+        return {"pairs": [{"marketCap": 1_200_000.0, "fdv": 1_200_000.0}]}
+
+    monkeypatch.setattr(dtw, "_get_json", fake_json)
+    state = {}
+    rows = [_new_pool_row("poolnb")]
+    out = dtw.collect(rows, dtw.accept_new, {}, "новый пул", state)
+    assert len(out) == 1 and out[0]["mc"] == 1_200_000.0
+    assert calls and "dexscreener" in calls[0]
+
+    # второй тик — из кэша, без сетевого вызова
+    calls.clear()
+    out2 = dtw.collect(rows, dtw.accept_new, {}, "новый пул", state)
+    assert out2 and not calls
+
+
+def test_new_pool_with_big_resolved_cap_is_hidden(monkeypatch):
+    monkeypatch.setattr(dtw, "_get_json",
+                        lambda url, timeout=25: {"pairs": [{"marketCap": 9_500_000.0}]})
+    rows = [_new_pool_row("poolbig")]
+    assert dtw.collect(rows, dtw.accept_new, {}, "новый пул", {}) == []
+
+
+def test_new_pool_cap_unknown_stays_hidden(monkeypatch):
+    # DexScreener не знает пул (или сеть недоступна) — капу проверить нельзя
+    def boom(url, timeout=25):
+        raise OSError("network down")
+
+    monkeypatch.setattr(dtw, "_get_json", boom)
+    rows = [_new_pool_row("poolunknown")]
+    assert dtw.collect(rows, dtw.accept_new, {}, "новый пул", {}) == []

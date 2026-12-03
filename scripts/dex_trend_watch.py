@@ -9,6 +9,8 @@ BURNIE, MSF-поток). Токен попадает в поле зрения п
 Что делает за тик (крон, no_agent, тишина в норме):
   • берёт топ-20 трендовых пулов Solana (trending_pools) и свежие пулы (new_pools);
   • жёсткий фильтр по деньгам (см. константы) — нанокапы и «витрины» не проходят;
+    **и потолок капитализации $3 млн** — крупнее не интересно: лёгкие деньги там уже
+    сделаны (указание владельца 03.12.2026: «не выше 3 млн»);
   • сообщает только НОВЫЕ записи (дедуп 24 ч), не более MAX_ITEMS в сообщении и
     не чаще раза в час — иначе это спам, а не сигнал.
 
@@ -35,10 +37,17 @@ TRENDING_URL = "https://api.geckoterminal.com/api/v2/networks/solana/trending_po
 NEW_POOLS_URL = "https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1"
 
 # ── пороги отбора (антиспам) ─────────────────────────────────────────────────
-TREND_MIN_LIQ = 150_000.0        # тренды: ликвидность
-TREND_MIN_VOL24 = 1_000_000.0    # тренды: объём за сутки
+TREND_MIN_LIQ = 60_000.0         # тренды: ликвидность. Было $150 тыс., но с потолком
+                                 # капы $3 млн такие токены не проходили: в выдаче
+                                 # 03.12 у всех малых кап ликвидность $6–95 тыс.
+TREND_MIN_VOL24 = 300_000.0      # тренды: объём за сутки (было $1 млн, та же причина)
 TREND_MIN_TXNS24 = 1_500         # тренды: сделок за сутки
+TREND_MIN_TRADERS = 300          # тренды: живых трейдеров (если API отдаёт поле)
 TREND_MIN_AGE_H = 2.0            # тренды: возраст пула (моложе — ещё не тренд)
+# Владелец 03.12.2026 после сводки с SI ($18 млн) и Bonk ($186 млн): «нужно снизить
+# капитализацию не выше 3 млн». Кап выше — уже не ранняя находка, а состоявшийся
+# токен: движение в нём даёт проценты, а не иксы, и новости по нему мы не ловим.
+MC_MAX_USD = 3_000_000.0         # потолок капитализации для обеих витрин
 NEW_MIN_LIQ = 60_000.0           # новые пулы: ликвидность
 NEW_MIN_VOL24 = 300_000.0        # новые пулы: объём за сутки
 NEW_MAX_AGE_H = 24.0             # новые пулы: возраст
@@ -117,15 +126,32 @@ def pool_row(entry: dict, now: datetime) -> dict | None:
     }
 
 
+def _cap_ok(row: dict) -> bool:
+    """Потолок капитализации $3 млн. Неизвестная капа — не пропускаем.
+
+    «Не выше 3 млн» — условие находки: без капы проверить его нельзя, поэтому
+    запись без market_cap/fdv в витрину не идёт.
+    """
+    mc = row.get("mc") or 0.0
+    return 0.0 < mc <= MC_MAX_USD
+
+
 def accept_trending(row: dict) -> bool:
+    if not _cap_ok(row):
+        return False
     if row["liq"] < TREND_MIN_LIQ or row["vol24"] < TREND_MIN_VOL24:
         return False
     if row["txns24"] < TREND_MIN_TXNS24:
+        return False
+    traders = row.get("traders24")
+    if traders is not None and traders < TREND_MIN_TRADERS:
         return False
     return row["age_h"] is None or row["age_h"] >= TREND_MIN_AGE_H
 
 
 def accept_new(row: dict) -> bool:
+    if not _cap_ok(row):
+        return False
     if row["liq"] < NEW_MIN_LIQ or row["vol24"] < NEW_MIN_VOL24:
         return False
     if row["age_h"] is not None:
@@ -153,12 +179,43 @@ def prune_seen(seen: dict, now: datetime) -> dict:
     return keep
 
 
-def collect(rows: list, accept, seen: dict, source: str) -> list:
+DEX_PAIR_URL = "https://api.dexscreener.com/latest/dex/pairs/solana/%s"
+MC_TTL_H = 2.0                   # кэш капы для новых пулов
+MC_CACHE_KEEP = 300              # записей кэша в журнале
+
+
+def resolve_mc(pool: str, state: dict) -> float:
+    """Капа нового пула: GeckoTerminal её не отдаёт (null), берём DexScreener.
+
+    Без капы нельзя выполнить условие владельца «не выше 3 млн», поэтому новый пул
+    без разрешённой капы в сводку не идёт. Кэш 2 ч — витрина новых пулов меняется
+    каждые 15 минут, повторно дёргать биржу по тому же адресу незачем.
+    """
+    cache = state.setdefault("mc_cache", {})
+    entry = cache.get(pool)
+    if isinstance(entry, dict):
+        ts = parse_ts(entry.get("ts"))
+        if ts and (datetime.now(timezone.utc) - ts) < timedelta(hours=MC_TTL_H):
+            return _f(entry.get("mc"))
+    mc = 0.0
+    try:
+        pairs = (_get_json(DEX_PAIR_URL % pool, timeout=15).get("pairs") or [])
+        if pairs:
+            mc = _f(pairs[0].get("marketCap") or pairs[0].get("fdv"))
+    except Exception:  # noqa: BLE001 — капы нет: запись не показываем
+        mc = 0.0
+    cache[pool] = {"mc": mc, "ts": datetime.now(timezone.utc).isoformat()}
+    return mc
+
+
+def collect(rows: list, accept, seen: dict, source: str, state: dict | None = None) -> list:
     out = []
     for entry in rows:
         row = pool_row(entry, now=datetime.now(timezone.utc))
         if not row or row["pool"] in seen:
             continue
+        if row["mc"] <= 0 and state is not None:
+            row["mc"] = resolve_mc(row["pool"], state)
         if not accept(row):
             continue
         row["source"] = source
@@ -274,7 +331,7 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001 — витрина недоступна: тишина
             print("витрина %s недоступна: %s" % (source, exc), file=sys.stderr)
             continue
-        found.extend(collect(entries, accept, seen, source))
+        found.extend(collect(entries, accept, seen, source, state))
 
     # дедуп внутри тика + сортировка: сначала тренды по объёму, затем новые пулы
     uniq: dict = {}
@@ -296,6 +353,9 @@ def main() -> int:
             seen[row["pool"]] = now.isoformat()   # не копим к следующему тику
 
     state["seen"] = dict(sorted(seen.items(), key=lambda kv: kv[1])[-SEEN_KEEP:])
+    mc_cache = state.get("mc_cache") or {}
+    state["mc_cache"] = dict(sorted(mc_cache.items(),
+                                    key=lambda kv: (kv[1] or {}).get("ts") or "")[-MC_CACHE_KEEP:])
     if not save_state(state):
         print("сообщение подавлено: журнал не сохранён", file=sys.stderr)
         return 1
