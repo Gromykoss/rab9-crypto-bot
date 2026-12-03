@@ -434,6 +434,32 @@ def _snap_ago(snaps, now, hours):
     return snaps[0] if snaps else None
 
 
+def _span_h(snap, now):
+    """Возраст опорного тика в часах — сколько сравнение реально покрывает."""
+    if not snap:
+        return None
+    try:
+        return (now - datetime.fromisoformat(snap["ts"])).total_seconds() / 3600.0
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+def _period_label(snap, now):
+    """Подпись периода по фактическому возрасту тика, а не по желаемому окну.
+
+    У токена моложе суток суточной истории нет: _snap_ago() отдаёт самый
+    старый тик, и подпись «сутки назад» становится ложью в отчёте (MARS,
+    03.12.2026: первый тик за 55 мин до алерта)."""
+    h = _span_h(snap, now)
+    if h is None:
+        return None
+    if h < 2.0:
+        return "%d мин" % max(1, int(round(h * 60)))
+    if h < 23.4:
+        return ("%.1f ч" % h).replace(".", ",")
+    return "сутки"
+
+
 def _prune_poisoned(snaps, price, liq):
     """Убирает из истории тики, записанные по битой USD-оценке пары.
 
@@ -526,8 +552,8 @@ def handle_token(cfg: dict, state: dict) -> list:
     s1h, s24h = _snap_ago(snaps, now, 1), _snap_ago(snaps, now, 24)
 
     # 1. резкое движение цены (при аномалии источника не сравниваем — база битая)
-    for kind, snap, th, label in (("price_1h", s1h, PRICE_FAST_PCT, "за час"),
-                                  ("price_24h", s24h, PRICE_DAY_PCT, "за сутки")):
+    for kind, snap, th in (("price_1h", s1h, PRICE_FAST_PCT),
+                           ("price_24h", s24h, PRICE_DAY_PCT)):
         if anomaly or not can_alert(ts, kind):
             continue
         ref = _f((snap or {}).get("price"))
@@ -535,6 +561,7 @@ def handle_token(cfg: dict, state: dict) -> list:
             continue
         delta = (price - ref) / ref * 100.0
         if abs(delta) >= th:
+            label = "за %s" % (_period_label(snap, now) or "период")
             msgs.append(
                 "%s ЦЕНЫ: %s (%s)\n"
                 "💵 %s → %s (%+.1f%%)\n"
@@ -587,16 +614,21 @@ def handle_token(cfg: dict, state: dict) -> list:
         d_ref = (liq - ref_liq) / ref_liq * 100.0 if ref_liq else 0.0
         d_peak = (liq - peak) / peak * 100.0 if peak else 0.0
         if ref_liq and (d_ref <= -LIQ_DROP_PCT or d_peak <= -LIQ_DROP_PCT):
+            ref_lbl = _period_label(s24h, now) or "период"
+            hist_lbl = _period_label(snaps[0], now) if snaps else None
+            peak_lbl = ("От суточного максимума"
+                        if (hist_lbl or "сутки") == "сутки"
+                        else "От максимума за %s наблюдения" % hist_lbl)
             msgs.append(
                 "⚠️ ЛИКВИДНОСТЬ УХОДИТ: %s\n"
-                "💧 Сейчас: %s | сутки назад: %s (%+.1f%%)\n"
-                "📉 От суточного максимума (%s): %+.1f%%\n"
+                "💧 Сейчас: %s | %s назад: %s (%+.1f%%)\n"
+                "📉 %s (%s): %+.1f%%\n"
                 "💵 Цена: %s | Объём 24ч: %s\n"
                 "🔎 Что это значит: ликвидность выводят из пула — падение цены идёт без "
                 "сопротивления, вплоть до полного вывода (rug). Проверьте пул вручную.\n"
                 "🔗 %s\n"
                 "⏱ %s Бишкек"
-                % (cfg["symbol"], fu(liq), fu(ref_liq), d_ref, fu(peak), d_peak,
+                % (cfg["symbol"], fu(liq), ref_lbl, fu(ref_liq), d_ref, peak_lbl, fu(peak), d_peak,
                    fp(price), fu(vol24), dex.get("pool_url") or "н/д", stamp))
             mark_alert(ts, "liq")
 

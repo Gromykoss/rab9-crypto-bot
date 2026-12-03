@@ -1,5 +1,5 @@
 import importlib.util
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -510,3 +510,55 @@ def test_history_age_reads_pool_creation_time():
     assert age_fresh is not None and age_fresh < token_watch.MIN_HISTORY_H
     assert age_old is not None and age_old > token_watch.MIN_HISTORY_H
     assert token_watch._age_h({}) is None                    # биржа не сказала — не блокируем
+
+
+# ── честный период сравнения у молодого токена (MARS, 03.12.2026) ───────────
+def test_period_label_uses_reference_age():
+    """Подпись периода — по фактическому возрасту опорного тика."""
+    now = datetime.now(timezone.utc)
+
+    def snap(h):
+        return {"ts": (now - timedelta(hours=h)).isoformat()}
+
+    assert token_watch._period_label(snap(55 / 60.0), now) == "55 мин"
+    assert token_watch._period_label(snap(1.0), now) == "60 мин"
+    assert token_watch._period_label(snap(6.2), now) == "6,2 ч"
+    assert token_watch._period_label(snap(24.1), now) == "сутки"
+    assert token_watch._period_label(None, now) is None
+
+
+def test_young_token_does_not_claim_24h_history(monkeypatch):
+    """У токена 55 мин истории: сравнение идёт с первым тиком, и отчёт обязан
+    называть этот период «55 мин», а не «сутки назад» (случай MARS 03.12)."""
+    mint = token_watch.TOKENS[0]["mint"]
+    now = datetime.now(timezone.utc)
+    first_ts = (now - timedelta(minutes=55)).isoformat()
+    dex_live = {
+        "ok": True, "price": 0.00047, "mc": 470_000.0, "liq": 52_874.0,
+        "vol24": 1_785_631.0, "vol1h": 0.0, "chg_1h": 0.0, "chg_24h": 0.0,
+        "buys": 100, "sells": 80, "ratio": 1.25, "pairs": 3, "clean_pairs": 3,
+        "exotic_pairs": 0, "exotic_liq": 0.0, "exotic_top": None,
+        "dexes": 1, "pool_url": "https://example.invalid/mars",
+        "created_ms": int((now - timedelta(hours=2)).timestamp() * 1000),
+    }
+    state = {"tokens": {mint: {
+        "snapshots": [{"ts": first_ts, "price": 0.00076, "liq": 64_590.0,
+                       "vol24": 1_715_930.0, "pairs": 3}],
+        "last_alert": {},
+        "metric_version": token_watch.METRIC_VERSION,
+        "announced": "2026-12-03T04:45:00+05:00",
+        "authorities": {"mint_authority": None, "freeze_authority": None, "decimals": 6},
+        "last_price": 0.00076, "last_liq": 64_590.0,
+    }}}
+    monkeypatch.setattr(token_watch, "fetch_dex", lambda m: dex_live)
+    monkeypatch.setattr(token_watch, "fetch_supply", lambda m: None)
+
+    messages = token_watch.handle_token(token_watch.TOKENS[0], state)
+    text = "\n".join(messages)
+
+    assert "ЛИКВИДНОСТЬ УХОДИТ" in text, text
+    assert "55 мин назад" in text, text
+    assert "От максимума за 55 мин наблюдения" in text, text
+    assert "за 55 мин" in text, text
+    assert "сутки назад" not in text, text
+    assert "От суточного максимума" not in text, text
