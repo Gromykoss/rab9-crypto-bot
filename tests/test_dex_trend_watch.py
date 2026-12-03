@@ -18,8 +18,11 @@ SPEC.loader.exec_module(dtw)
 
 
 def gt(name, address, age_h=5.0, liq=200_000.0, vol=1_500_000.0, txns=2_000,
-       mc=5_000_000.0, chg=25.0):
+       mc=5_000_000.0, chg=25.0, traders=None):
     created = datetime.now(timezone.utc) - timedelta(hours=age_h)
+    tx = {"buys": txns // 2, "sells": txns - txns // 2}
+    if traders is not None:
+        tx["unique_traders"] = traders
     return {"id": "solana_%s" % address, "type": "pool", "attributes": {
         "name": name,
         "address": address,
@@ -29,7 +32,7 @@ def gt(name, address, age_h=5.0, liq=200_000.0, vol=1_500_000.0, txns=2_000,
         "fdv_usd": str(mc),
         "reserve_in_usd": str(liq),
         "volume_usd": {"h24": str(vol), "h1": "1000"},
-        "transactions": {"h24": {"buys": txns // 2, "sells": txns - txns // 2}},
+        "transactions": {"h24": tx},
         "price_change_percentage": {"h24": str(chg)},
     }}
 
@@ -74,6 +77,58 @@ def test_new_pool_filters():
     assert not dtw.accept_new(dtw.pool_row(gt("H / SOL", "p3", liq=50_000.0,
                                               vol=350_000.0), now))
     assert not dtw.accept_new(dtw.pool_row(gt("I / SOL", "p4", vol=100_000.0), now))
+
+
+# ── антискам: EXEN 03.12.2026 (пул 6 минут, 18 сделок, +587 657%) ────────────
+def test_new_pool_rejects_seconds_old_pool():
+    now = datetime.now(timezone.utc)
+    assert not dtw.accept_new(dtw.pool_row(gt("X / SOL", "young", age_h=0.1), now))
+    assert dtw.accept_new(dtw.pool_row(gt("X / SOL", "mature", age_h=0.6), now))
+
+
+def test_new_pool_rejects_thin_trading():
+    now = datetime.now(timezone.utc)
+    assert not dtw.accept_new(dtw.pool_row(gt("X / SOL", "thin", txns=18), now))
+    assert dtw.accept_new(dtw.pool_row(gt("X / SOL", "ok", txns=60), now))
+
+
+def test_new_pool_rejects_few_traders():
+    now = datetime.now(timezone.utc)
+    few = dtw.pool_row(gt("X / SOL", "few", txns=200, traders=12), now)
+    ok = dtw.pool_row(gt("X / SOL", "many", txns=200, traders=40), now)
+    assert not dtw.accept_new(few)
+    assert dtw.accept_new(ok)
+    # биржа не отдала число трейдеров — проверку не применяем
+    assert dtw.accept_new(dtw.pool_row(gt("X / SOL", "unknown", txns=200), now))
+
+
+def test_new_pool_rejects_parabolic_move():
+    now = datetime.now(timezone.utc)
+    pump = dtw.pool_row(gt("X / SOL", "pump", chg=587_657.0), now)
+    calm = dtw.pool_row(gt("X / SOL", "calm", chg=250.0), now)
+    assert not dtw.accept_new(pump)      # уже разогнан — вход поздний
+    assert dtw.accept_new(calm)
+
+
+def test_exen_like_pool_is_rejected():
+    """Реальные атрибуты EXEN 03.12 00:31 UTC: пул 6 мин, 18 сделок, +587 657%."""
+    now = datetime.now(timezone.utc)
+    row = dtw.pool_row(gt("EXEN / SOL", "Ekk8EbBdA29ZmN44j8Hc1adTaXTxBj1EnZxbC5TJX6yZ",
+                          age_h=0.1, liq=927_198.0, vol=460_317.0, txns=18,
+                          chg=587_657.0, traders=10), now)
+    assert row["traders24"] == 10
+    assert not dtw.accept_new(row)
+
+
+def test_format_digest_shows_minutes_and_traders():
+    now = datetime.now(timezone.utc)
+    row = dtw.pool_row(gt("FRESH / SOL", "fresh1", age_h=0.5, liq=120_000.0,
+                          vol=400_000.0, txns=120, traders=55), now)
+    row["source"] = "новый пул"
+    text = dtw.format_digest([row])
+    assert "возраст 30 мин" in text
+    assert "трейдеров 55" in text
+    assert "разводка" in text
 
 
 def test_prune_seen_drops_entries_older_than_ttl():

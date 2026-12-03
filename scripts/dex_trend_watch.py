@@ -43,6 +43,17 @@ NEW_MIN_LIQ = 60_000.0           # новые пулы: ликвидность
 NEW_MIN_VOL24 = 300_000.0        # новые пулы: объём за сутки
 NEW_MAX_AGE_H = 24.0             # новые пулы: возраст
 
+# ── антискам для новых пулов (03.12.2026) ────────────────────────────────────
+# Повод: EXEN (пул создан 03.12 00:25 UTC) попал в сводку как «новый пул с
+# реальными деньгами»: 6 минут от роду, 18 сделок, +587 657% за полчаса,
+# «ликвидность $927 тыс.». Классическая разводка: цена раздута парой покупок,
+# «ликвидность» на 50% — бумажная стоимость раздутого токена, а не деньги.
+# Такие записи не должны проходить: смотрим не на витрину, а на реальную торговлю.
+NEW_MIN_AGE_MIN = 30.0           # моложе получаса — ещё не пул, а секунды после создания
+NEW_MIN_TXNS = 60                # сделок за сутки: меньше — это один-два кошелька
+NEW_MIN_TRADERS = 30             # уникальных трейдеров за сутки (нет поля — не проверяем)
+NEW_MAX_CHG24 = 1_000.0          # разгон больше ×11 за сутки — вход уже поздний
+
 SEEN_TTL_H = 24                  # сколько помним сообщённое (дедуп)
 MAX_ITEMS = 5                    # сколько токенов кладём в одно сообщение
 TREND_SLOTS = 3                  # резерв слотов под тренды
@@ -88,6 +99,8 @@ def pool_row(entry: dict, now: datetime) -> dict | None:
     age_h = (now - created).total_seconds() / 3600.0 if created else None
     txns = (attrs.get("transactions") or {}).get("h24") or {}
     chg = (attrs.get("price_change_percentage") or {}).get("h24")
+    chg1h = (attrs.get("price_change_percentage") or {}).get("h1")
+    traders = txns.get("unique_traders")
     name = str(attrs.get("name") or "")
     symbol = name.split("/")[0].strip() or name or "?"
     return {
@@ -98,7 +111,9 @@ def pool_row(entry: dict, now: datetime) -> dict | None:
         "mc": _f(attrs.get("market_cap_usd") or attrs.get("fdv_usd")),
         "vol24": _f((attrs.get("volume_usd") or {}).get("h24")),
         "txns24": int(_f(txns.get("buys")) + _f(txns.get("sells"))),
+        "traders24": int(_f(traders)) if traders is not None else None,
         "chg24": _f(chg) if chg is not None else None,
+        "chg1h": _f(chg1h) if chg1h is not None else None,
     }
 
 
@@ -113,7 +128,20 @@ def accept_trending(row: dict) -> bool:
 def accept_new(row: dict) -> bool:
     if row["liq"] < NEW_MIN_LIQ or row["vol24"] < NEW_MIN_VOL24:
         return False
-    return row["age_h"] is None or row["age_h"] <= NEW_MAX_AGE_H
+    if row["age_h"] is not None:
+        if row["age_h"] > NEW_MAX_AGE_H:
+            return False
+        if row["age_h"] * 60.0 < NEW_MIN_AGE_MIN:
+            return False
+    if row["txns24"] < NEW_MIN_TXNS:
+        return False
+    traders = row.get("traders24")
+    if traders is not None and traders < NEW_MIN_TRADERS:
+        return False
+    chg = row.get("chg24")
+    if chg is not None and abs(chg) > NEW_MAX_CHG24:
+        return False
+    return True
 
 
 def prune_seen(seen: dict, now: datetime) -> dict:
@@ -147,22 +175,32 @@ def fu(v) -> str:
     return "$%.0f" % v
 
 
+def fmt_age(hours) -> str:
+    if hours is None:
+        return "?"
+    if hours < 1.0:
+        return "%d мин" % max(1, int(round(hours * 60)))
+    return "%d ч" % int(hours)
+
+
 def format_digest(items: list) -> str:
     lines = ["🛰 НОВОЕ В DEX-ВИТРИНАХ (Solana): %d" % len(items)]
     for i, row in enumerate(items, 1):
-        age = "%d ч" % row["age_h"] if row.get("age_h") is not None else "?"
         chg = row.get("chg24")
         chg_s = "%+.0f%% за 24ч" % chg if chg is not None else "Δ24ч н/д"
         mc = ("капа %s · " % fu(row["mc"])) if row.get("mc") else ""
+        traders = row.get("traders24")
+        traders_s = (" · трейдеров %s" % "{:,}".format(traders).replace(",", " ")) if traders else ""
         lines.append(
-            "%d) %s · %sликв %s · объём 24ч %s · сделок %s · %s · возраст %s · %s\n   https://dexscreener.com/solana/%s"
+            "%d) %s · %sликв %s · объём 24ч %s · сделок %s%s · %s · возраст %s · %s\n   https://dexscreener.com/solana/%s"
             % (i, row["symbol"], mc, fu(row["liq"]), fu(row["vol24"]),
-               "{:,}".format(row["txns24"]).replace(",", " "), chg_s, age,
-               row["source"], row["pool"])
+               "{:,}".format(row["txns24"]).replace(",", " "), traders_s, chg_s,
+               fmt_age(row.get("age_h")), row["source"], row["pool"])
         )
-    lines.append("🔎 Что это значит: токен уже на витрине трендов (или только что "
-                 "создан с реальными деньгами). Это повод проверить его вручную, "
-                 "не рекомендация входа.")
+    lines.append("🔎 Что это значит: пул попал на витрину трендов или создан недавно при "
+                 "заметных деньгах. Это повод проверить вручную (ликвидность, держатели, "
+                 "кто и сколько сделок делает) — не рекомендация входа. Один скачок цены "
+                 "без сделок и трейдеров — это не сигнал, а разводка.")
     return "\n".join(lines)
 
 
