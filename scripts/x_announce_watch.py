@@ -41,6 +41,7 @@ ACCOUNTS = [
     {"handle": "SolClaudia_", "symbol": "CLAUDIA", "role": "аккаунт проекта"},
     {"handle": "claudia_popstar", "symbol": "CLAUDIA", "role": "персонаж"},
     {"handle": "BurnieSendersX", "symbol": "BURNIE", "role": "аккаунт проекта"},
+    {"handle": "dogwifjob_sol", "symbol": "JOB", "role": "аккаунт проекта"},
 ]
 
 # ── пороги ───────────────────────────────────────────────────────────────────

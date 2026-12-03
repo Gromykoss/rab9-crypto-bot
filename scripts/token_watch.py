@@ -72,6 +72,15 @@ TOKENS = [
                    "права mint/freeze отозваны; 08.11: алерт CABAL_EXPLOSION (30 пар, "
                    "предпочтение Meteora)",
     },
+    {
+        "symbol": "JOB",
+        "mint": "9Pq7aLAbhDG2tTnS22cm6kuysZVcZpLFE368HWuypump",
+        "note": "DogWifJob (dogwifjob.com, X @dogwifjob_sol, TG @dogwifjob), ~36 дней от роду",
+        "history": "03.12 (по указанию владельца): RugCheck 1/100 — права mint/freeze отозваны, "
+                   "топ-10 9,0%, 8 631 холдер, ликвидность $287 тыс., объём 24ч $1,66 млн, "
+                   "капитализация $6,1 млн; на CoinGecko (dogwifjob). Взят в наблюдение после "
+                   "двух дневных рывков: 01.12 +85%, 02.12 +84% (0,0018 → 0,0063)",
+    },
 ]
 
 # ── пороги и тайминги ────────────────────────────────────────────────────────
@@ -99,6 +108,7 @@ RPC_URL = "https://api.mainnet-beta.solana.com"
 VOLUME_WATCH = [
     {"symbol": "CLAUDIA", "mint": "2j5SaS7xy776qCBpyPQbZjyQSAtKiFgrwjfErthnW2ZM"},
     {"symbol": "BURNIE", "mint": "CGEDT9QZDvvH5GmVkWJH2BXiMJqMJySC9ihWyr7Spump"},
+    {"symbol": "JOB", "mint": "9Pq7aLAbhDG2tTnS22cm6kuysZVcZpLFE368HWuypump"},
 ]
 GT_OHLCV_5M = ("https://api.geckoterminal.com/api/v2/networks/solana/pools/"
                "%s/ohlcv/minute?limit=300&aggregate=5")

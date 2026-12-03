@@ -161,6 +161,19 @@ def test_format_digest_has_count_numbers_and_link():
     assert "не рекомендация входа" in text
 
 
+def test_rank_rows_prefers_trend_movers_over_giants():
+    trends = [
+        {"pool": "giant", "source": "тренды", "vol24": 50_000_000.0, "chg24": 5.0},
+        {"pool": "mover", "source": "тренды", "vol24": 1_660_000.0, "chg24": 84.0},
+        {"pool": "faller", "source": "тренды", "vol24": 3_000_000.0, "chg24": -40.0},
+    ]
+    news = [{"pool": "fresh", "source": "новый пул", "vol24": 400_000.0, "chg24": 900.0}]
+    ordered = [r["pool"] for r in dtw.rank_rows(trends + news)]
+    assert ordered[0] == "mover"           # +84% обходит гиганта с $50 млн объёма
+    assert ordered.index("giant") < ordered.index("faller")
+    assert ordered[-1] == "fresh"          # новые пулы идут после трендов
+
+
 def test_pick_digest_reserves_slots_for_new_pools():
     trends = [{"pool": "t%d" % i, "source": "тренды", "vol24": 10 - i} for i in range(5)]
     news = [{"pool": "n%d" % i, "source": "новый пул", "vol24": 5 - i} for i in range(3)]

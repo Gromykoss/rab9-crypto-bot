@@ -204,6 +204,21 @@ def format_digest(items: list) -> str:
     return "\n".join(lines)
 
 
+def rank_rows(rows) -> list:
+    """Порядок для выбора в сводку.
+
+    Тренды — по суточному движению, а не по абсолютному объёму: иначе вечные
+    гиганты (TRUMP, ZEC) занимают все 3 слота, и разгон вроде JOB 02.12
+    (+84% за день при объёме $1,66 млн) в сводку не попадает.
+    Новые пулы — по объёму.
+    """
+    def key(row):
+        if row.get("source") == "тренды":
+            return (0, -(_f(row.get("chg24"))), -_f(row.get("vol24")))
+        return (1, -_f(row.get("vol24")))
+    return sorted(rows, key=key)
+
+
 def pick_digest(rows: list, trend_slots: int = TREND_SLOTS,
                 new_slots: int = NEW_SLOTS) -> list:
     """Что кладём в одно сообщение: резервируем слоты под новые пулы, чтобы свежие
@@ -265,8 +280,7 @@ def main() -> int:
     uniq: dict = {}
     for row in found:
         uniq.setdefault(row["pool"], row)
-    rows = sorted(uniq.values(),
-                  key=lambda r: (r["source"] != "тренды", -r["vol24"]))
+    rows = rank_rows(list(uniq.values()))
 
     out: list = []
     if rows and cooldown_ok(state, now):
