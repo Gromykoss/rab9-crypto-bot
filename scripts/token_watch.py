@@ -178,6 +178,7 @@ FARM_MIN_TPS = 1.0            # сделок в секунду: живая ро�
 FARM_TX_RATE_GATE = 0.8       # темп по DexScreener, ниже — GeckoTerminal не дёргаем
 FARM_DUST_PCT = 60.0          # доля сделок дешевле $1
 FARM_OVERLAP_PCT = 50.0       # повторяемость кошельков от прошлого тика
+FARM_WALLET_TTL_MIN = 60      # «свои» кошельки помним час: окно сделок короче тика
 FARM_COOLDOWN_MIN = 720       # 12 ч на токен
 FARM_WALLETS_KEEP = 200       # сколько адресов помним для сравнения
 
@@ -947,17 +948,28 @@ def handle_volume_alerts(cfg: dict, state: dict) -> list:
     # когда темп уже не ниже порога фермы. Иначе контур молчал бы на лимите.
     farm_rate = _f(dex.get("tx5")) / 300.0
     farm = {}
+    prev_farm = ts.get("farm") or {}
     if farm_rate >= FARM_TX_RATE_GATE:
-        farm = farm_signature(fetch_pool_trades(pool), (ts.get("farm") or {}).get("wallets"))
+        farm = farm_signature(fetch_pool_trades(pool), (prev_farm.get("seen") or {}))
     if farm.get("ok"):
+        # Окно сделок (~70 с) короче тика (5 мин), поэтому «те же кошельки» считаем
+        # по накопленному набору за час, а не по одному прошлому срезу.
+        now_ts = time.time()
+        seen = {w: t for w, t in (prev_farm.get("seen") or {}).items()
+                if now_ts - t <= FARM_WALLET_TTL_MIN * 60}
+        for wallet in farm["wallets"]:
+            seen[wallet] = now_ts
+        if len(seen) > FARM_WALLETS_KEEP:
+            seen = dict(sorted(seen.items(), key=lambda kv: kv[1], reverse=True)[:FARM_WALLETS_KEEP])
         ts["farm"] = {"t": now_bk().isoformat(), "n": farm["n"],
                       "tps": round(farm["tps"], 2), "dust_pct": round(farm["dust_pct"], 1),
                       "overlap_pct": (round(farm["overlap_pct"], 1)
                                       if farm["overlap_pct"] is not None else None),
-                      "wallets": farm["wallets"]}
+                      "wallets": farm["wallets"], "seen": seen}
         if farm["flagged"] and can_alert(ts, "farm", FARM_COOLDOWN_MIN):
             mark_alert(ts, "farm")
-            overlap_line = ("🔁 %.0f%% кошельков те же, что в прошлом замере\n" % farm["overlap_pct"]
+            overlap_line = ("🔁 %.0f%% кошельков уже встречались в этом пуле за последний час\n"
+                            % farm["overlap_pct"]
                             if farm["overlap_pct"] is not None else "")
             lead.append(
                 "🤖 БОТ-ФЕРМА: %s\n"

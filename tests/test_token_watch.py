@@ -668,3 +668,26 @@ def test_farm_check_skips_geckoterminal_when_tempo_is_low(monkeypatch):
     monkeypatch.setattr(token_watch, "fetch_pool_trades", lambda pool: calls.append(pool) or [])
     assert token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], {}) == []
     assert calls == []
+
+
+def test_farm_remembers_wallets_across_ticks(monkeypatch):
+    # окно сделок (~70 с) короче тика (5 мин): «те же кошельки» видно только
+    # по накопленному набору, иначе признак повторяемости всегда молчал бы
+    monkeypatch.setattr(token_watch, "fetch_dex", lambda mint: {
+        **dex_data(), "pool_address": "POOL7", "tx5": 900,
+    })
+    monkeypatch.setattr(token_watch, "fetch_5m_candles", lambda pool: candles())
+    monkeypatch.setattr(token_watch, "fetch_pool_trades", lambda pool: ring_trades())
+    state = {}
+    token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], state)
+    ts = state["volume_watch"][token_watch.VOLUME_WATCH[0]["mint"]]
+    assert len(ts["farm"]["seen"]) == 76
+
+    token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], state)
+    assert ts["farm"]["overlap_pct"] == 100.0
+
+    # адреса старше часа забываются
+    ts["farm"]["seen"] = {w: 0.0 for w in ts["farm"]["seen"]}
+    monkeypatch.setattr(token_watch, "fetch_pool_trades", lambda pool: ring_trades(wallets=10))
+    token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], state)
+    assert set(ts["farm"]["seen"]) == {"W%03d" % i for i in range(10)}
