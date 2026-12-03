@@ -429,6 +429,16 @@ def test_volume_anomaly_ignores_fifteen_times():
     assert token_watch.volume_anomaly_signal(candles(tail=[(0.003700, 60_000)])) is None
 
 
+def test_signals_ignore_dead_token_with_tiny_dollars():
+    # BURNIE 03.12 02:00: медиана $9 за 5 мин, «всплеск» $94 = ×10 к медиане —
+    # старое правило прислало это в чат; в деньгах сигнала нет
+    dead = candles(flat_vol=9.0, flat_price=0.000579,
+                   tail=[(0.000600, 94.0)])
+    assert token_watch.ignition_signal(dead) is None
+    assert token_watch.volume_anomaly_signal(dead) is None
+    assert token_watch.quiet_accum_signal(dead) is None
+
+
 def test_x_times_grammar():
     assert token_watch._x_times(12.4) == "в 12 раз"
     assert token_watch._x_times(3.0) == "в 3 раза"

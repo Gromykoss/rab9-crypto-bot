@@ -144,6 +144,9 @@ VOL_ANOMALY_X = 20.0
 VOL_ANOMALY_COOLDOWN_MIN = 240
 
 VOL_ALERTS_MAX_PER_RUN = 3    # не больше трёх сигналов разгона за тик
+# Абсолютный пол объёма: у мёртвого токена «×20 к медиане» — это $90 против $4,5
+# (BURNIE 03.12 02:00 присылал именно такое). Сигнал обязан быть заметен в деньгах.
+VOL_MIN_USD = 2_000.0         # минимум объёма на сигнал (5 мин; для тихого набора — 30 мин)
 VOL_LOOKBACK = 288            # сутки 5-мин свечей
 VOL_MIN_CANDLES = 12          # меньше — статистики нет, молчим
 SNAPSHOT_KEEP = 600           # ~50 ч истории при тике раз в 5 мин
@@ -705,7 +708,7 @@ def ignition_signal(candles: list) -> dict | None:
         return None
     bar = max(VOL_IGNITE_X * med, VOL_IGNITE_P95_K * p95)
     chg = (last[1] - prev[1]) / prev[1] * 100.0 if prev[1] else 0.0
-    if last[2] < bar or chg < VOL_IGNITE_PCT:
+    if last[2] < bar or last[2] < VOL_MIN_USD or chg < VOL_IGNITE_PCT:
         return None
     return {"ts": last[0], "close": last[1], "vol": last[2], "median": med,
             "p95": p95, "bar": bar, "x": last[2] / med, "chg_pct": chg}
@@ -730,6 +733,8 @@ def quiet_accum_signal(candles: list) -> dict | None:
     ratio = v30 / (med * 6)
     if chg < VOL_QUIET_PCT or not (VOL_QUIET_MIN_X <= ratio <= VOL_QUIET_MAX_X):
         return None
+    if v30 < VOL_MIN_USD:                     # +8% на $300 оборота — не сигнал
+        return None
     return {"ts": closed[-1][0], "close": closed[-1][1], "chg_pct": chg,
             "vol30": v30, "ratio": ratio, "median": med}
 
@@ -746,7 +751,7 @@ def volume_anomaly_signal(candles: list) -> dict | None:
     closed = candles[:-1]
     last, prev = closed[-1], closed[-2]
     med, _ = _volume_profile(closed[:-1])
-    if med <= 0 or last[2] < VOL_ANOMALY_X * med:
+    if med <= 0 or last[2] < VOL_ANOMALY_X * med or last[2] < VOL_MIN_USD:
         return None
     chg = (last[1] - prev[1]) / prev[1] * 100.0 if prev[1] else 0.0
     return {"ts": last[0], "close": last[1], "vol": last[2], "median": med,
