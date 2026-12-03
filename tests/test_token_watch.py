@@ -679,3 +679,19 @@ def test_farm_alert_shows_wallet_concentration(monkeypatch):
     msgs = token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], {})
     assert len(msgs) == 1
     assert "кошельков" in msgs[0] and "сделки на кошелёк" in msgs[0]
+
+
+def test_main_checks_busiest_token_first(monkeypatch):
+    # GeckoTerminal лимитирует: первым должен идти токен с самым высоким темпом
+    calls = []
+    busiest = token_watch.VOLUME_WATCH[-1]["symbol"]
+    monkeypatch.setattr(token_watch, "handle_token", lambda cfg, state: [])
+    monkeypatch.setattr(token_watch, "maybe_digest", lambda cfg, state: [])
+    monkeypatch.setattr(token_watch, "handle_volume_alerts",
+                        lambda cfg, state: calls.append(cfg["symbol"]) or [])
+    monkeypatch.setattr(token_watch, "load_state", lambda: {
+        "volume_watch": {token_watch.VOLUME_WATCH[-1]["mint"]: {"tx5": 5.0}},
+    })
+    monkeypatch.setattr(token_watch, "save_state", lambda state: True)
+    assert token_watch.main() == 0
+    assert calls[0] == busiest and len(calls) == len(token_watch.VOLUME_WATCH)

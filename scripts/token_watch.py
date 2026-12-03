@@ -944,6 +944,7 @@ def handle_volume_alerts(cfg: dict, state: dict) -> list:
     # лимит (429 после 2–3 запросов подряд), поэтому поштучные сделки тянем только
     # когда темп уже не ниже порога фермы. Иначе контур молчал бы на лимите.
     farm_rate = _f(dex.get("tx5")) / 300.0
+    ts["tx5"] = round(farm_rate, 3)      # темп для порядка обхода на следующем тике
     farm = {}
     if farm_rate >= FARM_TX_RATE_GATE:
         farm = farm_signature(fetch_pool_trades(pool))
@@ -1074,7 +1075,12 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001 — один токен не должен ломать остальные
             print("%s: %s" % (cfg.get("symbol"), exc), file=sys.stderr)
     alerts: list = []
-    for cfg in VOLUME_WATCH:
+    # GeckoTerminal лимитирует по IP (429 после 2–3 запросов подряд), поэтому первым
+    # идёт самый активный токен прошлого тика: иначе его запрос глушится лимитом.
+    order = sorted(VOLUME_WATCH,
+                   key=lambda c: -((state.get("volume_watch") or {})
+                                   .get(c["mint"], {}).get("tx5") or 0.0))
+    for cfg in order:
         try:
             alerts.extend(handle_volume_alerts(cfg, state))
         except Exception as exc:  # noqa: BLE001 — один токен не должен ломать остальные
