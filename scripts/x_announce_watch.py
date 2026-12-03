@@ -12,6 +12,10 @@ Grok», а тизер «Some VERY BIG news coming soon» вышел в акка�
   • фильтр: текст совпал с ключевыми словами анонса (announcement, listing,
     partnership, airdrop, «big news», Grok voice, листинг на бирже) — ИЛИ это
     ретвит такого анонса (ретвиты приходят текстом «RT @author: …»);
+  • для KOL-аккаунтов (запись с pattern) правило другое: ловим ЛЮБОЙ пост, где
+    есть тикер (для JOB — «$JOB»/«dogwifjob»), без требования слов-анонсов.
+    Основание 03.12: запал JOB 01.12 19:50 шёл через 2 минуты после твита
+    @BrotherMKT, а вспышка 02.12 20:05–20:25 — внутри поста @CookerFlips;
   • свежесть: сообщаем только посты не старше RECENT_HOURS (иначе после простоя
     прилетел бы весь бэклог);
   • антиспам: не больше MAX_PER_RUN сообщений за тик и не чаще COOLDOWN_MIN
@@ -42,6 +46,14 @@ ACCOUNTS = [
     {"handle": "claudia_popstar", "symbol": "CLAUDIA", "role": "персонаж"},
     {"handle": "BurnieSendersX", "symbol": "BURNIE", "role": "аккаунт проекта"},
     {"handle": "dogwifjob_sol", "symbol": "JOB", "role": "аккаунт проекта"},
+    # KOL-коллы (03.12.2026). Оба разгона JOB начались в пределах 0–20 минут от
+    # их твитов: 01.12 19:48 @BrotherMKT — запал в 19:50; 02.12 20:23
+    # @CookerFlips — вспышка 20:05–20:25. Для них ловим ЛЮБОЙ пост про токен,
+    # а не только слова-триггеры: упоминание у такого аккаунта само по себе событие.
+    {"handle": "CookerFlips", "symbol": "JOB", "role": "KOL-колл", "match": "symbol",
+     "pattern": r"\$job\b|dogwifjob"},
+    {"handle": "BrotherMKT", "symbol": "JOB", "role": "KOL-колл", "match": "symbol",
+     "pattern": r"\$job\b|dogwifjob"},
 ]
 
 # ── пороги ───────────────────────────────────────────────────────────────────
@@ -119,6 +131,19 @@ def matches(text: str) -> list:
     return sorted({m.group(0).lower() for m in KEYWORD_RE.finditer(text or "")})
 
 
+def symbol_matches(cfg: dict, text: str) -> list:
+    """Упоминания тикера — режим KOL-аккаунтов (match=symbol).
+
+    У KOL ловим сам факт поста про токен ($JOB в каштаге, dogwifjob, адрес),
+    а не слова «announcement»: 02.12 у @CookerFlips это был обычный пост
+    «ATH on $JOB. Called it yesterday», и он совпал с началом вспышки.
+    """
+    pattern = cfg.get("pattern")
+    if not pattern:
+        return []
+    return sorted({m.group(0).lower() for m in re.compile(pattern, re.IGNORECASE).finditer(text or "")})
+
+
 def fresh(post: dict, now: datetime, hours: int = RECENT_HOURS) -> bool:
     ts = parse_ts(post.get("created_at"))
     if ts is None:
@@ -145,6 +170,18 @@ def format_msg(cfg: dict, post: dict) -> str:
     if len(text) > TEXT_LIMIT:
         text = text[:TEXT_LIMIT] + "…"
     stamp = now_bk().strftime("%d.%m %H:%M")
+    if cfg.get("match") == "symbol":
+        return (
+            "📣 KOL-ПОСТ ПО $%s: @%s\n"
+            "🕒 %s Бишкек · ❤️ %s · 🔁 %s\n"
+            "📝 %s\n"
+            "📌 Посты этого аккаунта про JOB совпадали с началом разгона в пределах "
+            "20 минут (01.12 и 02.12) — смотри цену и объём.\n"
+            "🔗 https://x.com/%s/status/%s"
+            % (cfg["symbol"], cfg["handle"], stamp,
+               metrics.get("like_count", "?"), metrics.get("retweet_count", "?"),
+               text, cfg["handle"], post["id"])
+        )
     return (
         "📣 АНОНС В X: %s (%s)\n"
         "🕒 %s Бишкек · ❤️ %s · 🔁 %s\n"
@@ -194,7 +231,9 @@ def handle_account(cfg: dict, state: dict, now: datetime) -> list:
     for post in new_posts:
         if not fresh(post, now):
             continue
-        found = matches(str(post.get("text") or ""))
+        found = (symbol_matches(cfg, str(post.get("text") or ""))
+                 if cfg.get("match") == "symbol"
+                 else matches(str(post.get("text") or "")))
         if not found:
             continue
         if not cooldown_ok(acc, now):

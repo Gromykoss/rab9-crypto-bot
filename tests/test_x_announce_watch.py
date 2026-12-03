@@ -143,3 +143,32 @@ def test_main_is_silent_when_journal_is_unwritable(monkeypatch, tmp_path, capsys
     assert xaw.main() == 1
     captured = capsys.readouterr()
     assert captured.out == "" and "журнал не сохранён" in captured.err
+
+# ── KOL-коллы (03.12.2026) ───────────────────────────────────────────────────
+# Основание: запал JOB 01.12 19:50 — через 2 минуты после твита @BrotherMKT
+# (24,5 тыс. подписчиков); вспышка 02.12 20:05–20:25 — вокруг поста
+# @CookerFlips (139 тыс.) «ATH on $JOB. Called it yesterday» 20:23.
+KOL = {"handle": "CookerFlips", "symbol": "JOB", "role": "KOL-колл",
+       "match": "symbol", "pattern": r"\$job\b|dogwifjob"}
+
+
+def test_kol_symbol_match_needs_no_announcement_words():
+    assert xaw.symbol_matches(KOL, "ATH on $JOB. Called it yesterday.") == ["$job"]
+
+
+def test_kol_symbol_match_accepts_project_name():
+    assert xaw.symbol_matches(KOL, "dogwifjob is hiring") == ["dogwifjob"]
+
+
+def test_kol_symbol_match_skips_unrelated_post():
+    assert xaw.symbol_matches(KOL, "gm, solana season again") == []
+    assert xaw.matches("gm, solana season again") == []
+
+
+def test_kol_post_is_reported_without_keywords(monkeypatch):
+    monkeypatch.setattr(xaw, "_xweb",
+                        lambda: StubX([post("9", "ATH on $JOB. Called it yesterday.")]))
+    state = state_for("CookerFlips")
+    msgs = xaw.handle_account(KOL, state, datetime.now(timezone.utc))
+    assert len(msgs) == 1
+    assert "KOL-ПОСТ ПО $JOB: @CookerFlips" in msgs[0]

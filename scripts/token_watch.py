@@ -26,11 +26,20 @@
                                  признак кабала: 08.11 по CLAUDIA был CABAL_EXPLOSION)
        • ПАРА ВНЕ РАСЧЁТА     — один раз на адрес пары: экзотическая котировка
                                  с «ликвидностью» ≥ 5× от чистых пар (спуф-витрина)
-  3b) РАННИЙ СИГНАЛ ПО ОБЪЁМУ (VOLUME_WATCH, 02.12.2026, решение владельца):
-     для наблюдаемых токенов (CLAUDIA, BURNIE; GROKSIE снят 02.12 по указанию
-     владельца) — 5-минутные свечи
-     GeckoTerminal по главному пулу: объём последней ЗАКРЫТОЙ свечи ≥ 10× медианы
-     суток при почти плоской цене (|Δ| ≤ 10%) → алерт «объём растёт раньше цены».
+  3b) СИГНАЛЫ РАЗГОНА (VOLUME_WATCH, 02.12.2026; перекалибровка 03.12.2026):
+     для наблюдаемых токенов (CLAUDIA, BURNIE, JOB) — 5-минутные свечи
+     GeckoTerminal по главному пулу, только по ЗАКРЫТЫМ свечам. Три сигнала:
+       • ЗАПАЛ        — объём свечи ≥ max(3× медианы суток, 0,7× p95 суток) И
+                        свеча ≥ +2,5%: первый импульс. На истории JOB (13,3 дня,
+                        7 разгонов ≥+20%/час) накрыл 7 из 7, медиана хода +8,9%
+                        за 2 ч, но медианная просадка −6,4% — это «смотреть», не вход.
+       • ТИХИЙ НАБОР  — рост ≥8% за 30 мин при объёме 0,8–2,5× медианы суток:
+                        рост без вспышки. 02.12 у JOB шёл 30 мин до запала
+                        (+26,1% с 19:30 до 20:05 на объёме ниже медианы).
+       • АНОМАЛИЯ     — объём ≥20× медианы суток при любом движении цены.
+                        Прежнее правило требовало плоской цены (|Δ|≤10%) и на
+                        истории JOB дало 6 срабатываний, ни одно не дало +15%:
+                        оно ловило разгрузку после движения, а не начало.
      Причина: цена — самый поздний индикатор. 01.12 CLAUDIA сделала +178% внутри
      одного 5-мин окна между тиками 18:08 и 18:23, а объём был ×21 к медиане уже
      в 18:05 при цене +6% — этот сигнал и ловим. Тик контура — раз в 5 минут.
@@ -112,10 +121,29 @@ VOLUME_WATCH = [
 ]
 GT_OHLCV_5M = ("https://api.geckoterminal.com/api/v2/networks/solana/pools/"
                "%s/ohlcv/minute?limit=300&aggregate=5")
-VOL_BURST_X = 10.0            # во столько раз объём свечи больше медианы суток
-VOL_BURST_FLAT_PCT = 10.0     # при таком движении цены свеча считается «плоской»
-VOL_BURST_COOLDOWN_MIN = 60   # антиспам на токен
-VOL_BURST_MAX_PER_RUN = 2     # не больше двух ранних сигналов за тик
+# Запал: объём резко выше обычного И цена уже пошла. Порог = max(VOL_IGNITE_X ×
+# медианы, VOL_IGNITE_P95_K × p95) — калибровка по самому токену: у ликвидного
+# CLAUDIA медиана шумит сильнее, поэтому абсолютный ×3 там давал бы вдвое больше
+# ложных срабатываний (проверено на 2998 свечах 22.11–03.12).
+VOL_IGNITE_X = 3.0            # минимум: во столько раз объём выше медианы суток
+VOL_IGNITE_P95_K = 0.7        # и не ниже 0,7 × p95 объёмов суток
+VOL_IGNITE_PCT = 2.5          # рост закрытой свечи, % — ниже считаем шумом
+VOL_IGNITE_COOLDOWN_MIN = 45  # антиспам на токен
+
+# Тихий набор: рост без вспышки объёма — самый ранний признак набора позиции.
+VOL_QUIET_PCT = 8.0           # рост за 30 минут, %
+VOL_QUIET_MIN_X = 0.8         # объём 30 минут от медианы: ниже — мёртвый рынок
+VOL_QUIET_MAX_X = 2.5         # выше — это уже запал, а не тихий набор
+VOL_QUIET_COOLDOWN_MIN = 180
+
+# Аномалия объёма: всплеск при любом движении цены (в т.ч. слив).
+# Порог 20× и кулдаун 240 мин — по истории: при 10×/60 мин на CLAUDIA выходило
+# 43 срабатывания за 10 дней (спам); 20×/240 мин даёт 1,3/сутки у CLAUDIA
+# и 0,2/сутки у JOB при сохранении самых крупных всплесков.
+VOL_ANOMALY_X = 20.0
+VOL_ANOMALY_COOLDOWN_MIN = 240
+
+VOL_ALERTS_MAX_PER_RUN = 3    # не больше трёх сигналов разгона за тик
 VOL_LOOKBACK = 288            # сутки 5-мин свечей
 VOL_MIN_CANDLES = 12          # меньше — статистики нет, молчим
 SNAPSHOT_KEEP = 600           # ~50 ч истории при тике раз в 5 мин
@@ -642,27 +670,85 @@ def fetch_5m_candles(pool: str) -> list:
     return out
 
 
-def volume_burst_signal(candles: list, lookback: int = VOL_LOOKBACK,
-                        burst_x: float = VOL_BURST_X,
-                        flat_pct: float = VOL_BURST_FLAT_PCT) -> dict | None:
-    """Ранний сигнал: объём закрытой 5-мин свечи ≥ burst_x × медианы суток при плоской цене.
+def _percentile(values, pct: float) -> float:
+    """Перцентиль по положительным значениям (линейная интерполяция)."""
+    vals = sorted(v for v in values if v > 0)
+    if not vals:
+        return 0.0
+    k = (len(vals) - 1) * pct / 100.0
+    lo_i = int(k)
+    hi_i = min(lo_i + 1, len(vals) - 1)
+    return vals[lo_i] + (vals[hi_i] - vals[lo_i]) * (k - lo_i)
 
-    Чистая функция (никаких сетевых вызовов) — проверяется юнит-тестами.
-    Возвращает детали сигнала или None.
+
+def _volume_profile(closed: list, lookback: int = VOL_LOOKBACK) -> tuple:
+    """Медиана и p95 объёмов суток — по свечам ДО оцениваемой."""
+    vols = [v for _, _, v in closed[-lookback:] if v > 0]
+    if len(vols) < VOL_MIN_CANDLES:
+        return 0.0, 0.0
+    return _median(vols), _percentile(vols, 95)
+
+
+def ignition_signal(candles: list) -> dict | None:
+    """ЗАПАЛ: объём закрытой свечи резко выше обычного И цена уже пошла.
+
+    Порог не фиксированный: max(3× медианы суток, 0,7× p95 суток). Калибровка
+    по самому токену гасит шум ликвидных пар (у CLAUDIA p95 ≈ 6× медианы).
+    Чистая функция — проверяется юнит-тестами.
+    """
+    if len(candles) < VOL_MIN_CANDLES + 2:
+        return None
+    closed = candles[:-1]                      # последняя свеча ещё не закрыта
+    last, prev = closed[-1], closed[-2]
+    med, p95 = _volume_profile(closed[:-1])
+    if med <= 0:
+        return None
+    bar = max(VOL_IGNITE_X * med, VOL_IGNITE_P95_K * p95)
+    chg = (last[1] - prev[1]) / prev[1] * 100.0 if prev[1] else 0.0
+    if last[2] < bar or chg < VOL_IGNITE_PCT:
+        return None
+    return {"ts": last[0], "close": last[1], "vol": last[2], "median": med,
+            "p95": p95, "bar": bar, "x": last[2] / med, "chg_pct": chg}
+
+
+def quiet_accum_signal(candles: list) -> dict | None:
+    """ТИХИЙ НАБОР: рост за 30 минут БЕЗ вспышки объёма (объём 0,8–2,5× медианы).
+
+    02.12 у JOB с 19:30 до 20:05 цена прошла +26,1% на объёме 0,7–1,5× медианы,
+    и только в 20:05 пришёл запал. Это самый ранний механический признак.
+    """
+    if len(candles) < VOL_MIN_CANDLES + 8:
+        return None
+    closed = candles[:-1]
+    win = closed[-6:]                          # 30 минут
+    start = closed[-7][1]
+    med, _ = _volume_profile(closed[:-6])
+    if med <= 0 or not start:
+        return None
+    chg = (closed[-1][1] / start - 1) * 100.0
+    v30 = sum(v for _, _, v in win)
+    ratio = v30 / (med * 6)
+    if chg < VOL_QUIET_PCT or not (VOL_QUIET_MIN_X <= ratio <= VOL_QUIET_MAX_X):
+        return None
+    return {"ts": closed[-1][0], "close": closed[-1][1], "chg_pct": chg,
+            "vol30": v30, "ratio": ratio, "median": med}
+
+
+def volume_anomaly_signal(candles: list) -> dict | None:
+    """АНОМАЛИЯ: объём закрытой свечи ≥10× медианы суток при ЛЮБОМ движении цены.
+
+    Раньше здесь требовалась плоская цена (|Δ|≤10%) — на истории JOB такое
+    правило дало 6 срабатываний и ни одного хода +15%: оно ловило разгрузку
+    после движения. Направление теперь сообщается в тексте, а не отсекается.
     """
     if len(candles) < VOL_MIN_CANDLES + 1:
         return None
-    closed = candles[:-1]                     # последняя свеча ещё не закрыта
+    closed = candles[:-1]
     last, prev = closed[-1], closed[-2]
-    vols = [v for _, _, v in closed[-lookback:] if v > 0]
-    if len(vols) < VOL_MIN_CANDLES:
-        return None
-    med = _median(vols)
-    if med <= 0 or last[2] < burst_x * med:
+    med, _ = _volume_profile(closed[:-1])
+    if med <= 0 or last[2] < VOL_ANOMALY_X * med:
         return None
     chg = (last[1] - prev[1]) / prev[1] * 100.0 if prev[1] else 0.0
-    if abs(chg) > flat_pct:
-        return None
     return {"ts": last[0], "close": last[1], "vol": last[2], "median": med,
             "x": last[2] / med, "chg_pct": chg}
 
@@ -674,8 +760,8 @@ def _x_times(x: float) -> str:
     return "в %d %s" % (n, tail)
 
 
-def handle_volume_burst(cfg: dict, state: dict) -> list:
-    """Один токен VOLUME_WATCH: ищем всплеск объёма до движения цены."""
+def handle_volume_alerts(cfg: dict, state: dict) -> list:
+    """Один токен VOLUME_WATCH: запал → тихий набор → аномалия, не больше одного за тик."""
     mint = cfg["mint"]
     ts = state.setdefault("volume_watch", {}).setdefault(mint, {"last_alert": {}})
     dex = fetch_dex(mint)
@@ -685,24 +771,60 @@ def handle_volume_burst(cfg: dict, state: dict) -> list:
     if not pool:
         return []
     ts["pool"] = pool
-    sig = volume_burst_signal(fetch_5m_candles(pool))
-    if not sig or not can_alert(ts, "vol_burst", VOL_BURST_COOLDOWN_MIN):
+    candles = fetch_5m_candles(pool)
+    if not candles:
         return []
-    mark_alert(ts, "vol_burst")
     stamp = now_bk().strftime("%d.%m %H:%M")
-    return [
-        "⚡ РАННИЙ СИГНАЛ ОБЪЁМА: %s\n"
-        "📊 Объём за 5 мин: %s — %s выше медианы суток (%s)\n"
-        "💵 Цена пока почти не сдвинулась: %s (%+.1f%% за 5 мин)\n"
-        "💰 Капитализация: %s | Ликвидность: %s | Объём 24ч: %s\n"
-        "🔎 Что это значит: объём растёт раньше цены — обычно это первый сигнал "
-        "разгона (реже — подготовка к сливу: сторону покажут следующие минуты).\n"
-        "🔗 %s\n"
-        "⏱ %s Бишкек"
-        % (cfg["symbol"], fu(sig["vol"]), _x_times(sig["x"]), fu(sig["median"]),
-           fp(sig["close"]), sig["chg_pct"], fu(dex.get("mc")), fu(dex.get("liq")),
-           fu(dex.get("vol24")), dex.get("pool_url") or "н/д", stamp)
-    ]
+    money = "💰 Капитализация: %s | Ликвидность: %s | Объём 24ч: %s\n" % (
+        fu(dex.get("mc")), fu(dex.get("liq")), fu(dex.get("vol24")))
+    link = "🔗 %s\n⏱ %s Бишкек" % (dex.get("pool_url") or "н/д", stamp)
+
+    ign = ignition_signal(candles)
+    if ign and can_alert(ts, "ignite", VOL_IGNITE_COOLDOWN_MIN):
+        mark_alert(ts, "ignite")
+        mark_alert(ts, "quiet")     # после запала «тихий набор» уже не актуален
+        return [
+            "🚀 ЗАПАЛ: %s\n"
+            "📊 5 мин: объём %s — %s выше медианы суток (%s), цена уже пошла\n"
+            "💵 Свеча %+.1f%%, цена %s\n"
+            "%s"
+            "📌 История JOB (13 дней, 7 разгонов): после запала медиана хода +8,9%% за 2 ч, "
+            "29%% сигналов дают ≥+15%%, но медианная просадка −6,4%% — это «смотреть», не вход.\n"
+            "%s"
+            % (cfg["symbol"], fu(ign["vol"]), _x_times(ign["x"]), fu(ign["median"]),
+               ign["chg_pct"], fp(ign["close"]), money, link)
+        ]
+
+    quiet = quiet_accum_signal(candles)
+    if quiet and can_alert(ts, "quiet", VOL_QUIET_COOLDOWN_MIN):
+        mark_alert(ts, "quiet")
+        return [
+            "🤫 ТИХИЙ НАБОР: %s\n"
+            "📈 +%.1f%% за 30 минут при объёме %.1f× медианы суток (%s) — рост без вспышки\n"
+            "💵 Цена %s\n"
+            "%s"
+            "📌 Так начинался разгон JOB 02.12: +26,1%% за 35 минут ДО первого всплеска объёма.\n"
+            "%s"
+            % (cfg["symbol"], quiet["chg_pct"], quiet["ratio"], fu(quiet["median"]),
+               fp(quiet["close"]), money, link)
+        ]
+
+    anom = volume_anomaly_signal(candles)
+    if anom and can_alert(ts, "anomaly", VOL_ANOMALY_COOLDOWN_MIN):
+        mark_alert(ts, "anomaly")
+        hint = ("объём при падении — похоже на разгрузку/слив"
+                if anom["chg_pct"] < 0 else "объём растёт вместе с ценой")
+        return [
+            "⚡ АНОМАЛИЯ ОБЪЁМА: %s\n"
+            "📊 5 мин: %s — %s выше медианы суток (%s)\n"
+            "💵 Цена %s (%+.1f%% за 5 мин): %s\n"
+            "%s"
+            "📌 Сама по себе аномалия о разгоне не говорит — смотрим следующие минуты.\n"
+            "%s"
+            % (cfg["symbol"], fu(anom["vol"]), _x_times(anom["x"]), fu(anom["median"]),
+               fp(anom["close"]), anom["chg_pct"], hint, money, link)
+        ]
+    return []
 
 
 def maybe_digest(cfg: dict, state: dict) -> list:
@@ -760,17 +882,17 @@ def main() -> int:
             out.extend(maybe_digest(cfg, state))
         except Exception as exc:  # noqa: BLE001 — один токен не должен ломать остальные
             print("%s: %s" % (cfg.get("symbol"), exc), file=sys.stderr)
-    bursts: list = []
+    alerts: list = []
     for cfg in VOLUME_WATCH:
         try:
-            bursts.extend(handle_volume_burst(cfg, state))
+            alerts.extend(handle_volume_alerts(cfg, state))
         except Exception as exc:  # noqa: BLE001 — один токен не должен ломать остальные
             print("%s: %s" % (cfg.get("symbol"), exc), file=sys.stderr)
-    if len(bursts) > VOL_BURST_MAX_PER_RUN:
-        print("ранних сигналов объёма %d — отправляю первые %d из них"
-              % (len(bursts), VOL_BURST_MAX_PER_RUN), file=sys.stderr)
-        bursts = bursts[:VOL_BURST_MAX_PER_RUN]
-    out.extend(bursts)
+    if len(alerts) > VOL_ALERTS_MAX_PER_RUN:
+        print("сигналов разгона %d — отправляю первые %d из них"
+              % (len(alerts), VOL_ALERTS_MAX_PER_RUN), file=sys.stderr)
+        alerts = alerts[:VOL_ALERTS_MAX_PER_RUN]
+    out.extend(alerts)
     if not save_state(state):
         print("сообщения подавлены: состояние не удалось сохранить", file=sys.stderr)
         return 1

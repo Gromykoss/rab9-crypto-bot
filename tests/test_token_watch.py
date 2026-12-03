@@ -315,70 +315,118 @@ def test_burnie_best_pair_skips_bogus_usd_record():
     assert ns["_best_pair"](exotic_only)["pairAddress"] == MM_POOL
 
 
-# ── 02.12.2026: ранний сигнал по объёму (VOLUME_WATCH) ───────────────────────
-# Живой факт CLAUDIA 01.12: медиана 5-мин объёма за сутки до рывка — $613;
-# свеча 18:05 дала 12 582 (×21) при цене +5,9%; свеча 18:10 — 752 465 (×1227)
-# и уже +118%. Прежний контур сказал об этом только в 18:23 текстом «+178,6%»,
-# то есть после движения. Здесь проверяем, что новый триггер берёт 18:05.
+# ── 03.12.2026: сигналы разгона (VOLUME_WATCH) ──────────────────────────────
+# Основание — исследование истории: 3 997 пятиминутных свечей JOB (13,3 дня,
+# 7 разгонов ≥+20%/час) и 2 998 свечей CLAUDIA (10,4 дня, 3 разгона).
+# Прежнее правило «≥10× медианы И плоская цена» на JOB дало 6 срабатываний,
+# ни одно не дало +15% за 2 ч (медиана +3,5%, просадка −8,9%): оно ловило
+# разгрузку после движения. Запал (≥3× и свеча ≥+2,5%) накрыл 7 из 7 разгонов,
+# медиана хода +8,9% за 2 ч при медианной просадке −6,4%.
 
-def candles(flat_vol=613.0, flat_price=0.007057, n=288, burst_vol=None,
-            burst_price=None, in_progress_vol=0.0, in_progress_price=None):
-    """Плохие сутки 5-мин свечей + необязательная «вспышка» в последней закрытой."""
+# Реальные свечи JOB 02.12.2026 (GeckoTerminal, пул HAUVBm…x4C8).
+JOB_1930_2005 = [
+    (0.003998, 6_184),   # 19:30  +8,47% — начало тихого набора
+    (0.004153, 6_001),   # 19:35
+    (0.004242, 4_562),   # 19:40
+    (0.004352, 5_026),   # 19:45
+    (0.004423, 2_884),   # 19:50
+    (0.004474, 4_418),   # 19:55
+    (0.004498, 3_077),   # 20:00
+    (0.004648, 16_821),  # 20:05  ЗАПАЛ: ×4,15 к медиане, +3,33%
+]
+
+
+def tail_last_price(tail, default):
+    return tail[-1][0] if tail else default
+
+
+def candles(flat_vol=4_054.0, flat_price=0.003700, n=288, tail=None,
+            in_progress_vol=0.0, in_progress_price=None):
+    """Плоская история суток (медиана 4 054 — как у JOB до разгона) + хвост."""
     out = []
     ts = 1_760_000_000
     for i in range(n):
         out.append((ts + i * 300, flat_price, flat_vol))
-    if burst_vol is not None:
-        out.append((ts + n * 300, burst_price if burst_price is not None else flat_price,
-                    burst_vol))
-    out.append((ts + (n + 1) * 300, in_progress_price or flat_price, in_progress_vol))
+    for i, (price, vol) in enumerate(tail or []):
+        out.append((ts + (n + i) * 300, price, vol))
+    out.append((ts + (n + len(tail or [])) * 300,
+                in_progress_price or tail_last_price(tail, flat_price),
+                in_progress_vol))
     return out
 
 
-def test_volume_burst_catches_claudia_1805_candle():
-    sig = token_watch.volume_burst_signal(candles(burst_vol=12_582.0, burst_price=0.007490))
+# ── ЗАПАЛ ────────────────────────────────────────────────────────────────────
+def test_ignition_catches_job_2005_candle():
+    sig = token_watch.ignition_signal(candles(tail=JOB_1930_2005))
     assert sig is not None
-    assert abs(sig["x"] - 12582 / 613) < 0.5
-    assert abs(sig["chg_pct"] - 6.1) < 0.2
+    assert abs(sig["chg_pct"] - 3.33) < 0.05
+    assert sig["x"] > 4.0
+    assert sig["close"] == 0.004648
 
 
-def test_volume_burst_needs_flat_price():
-    # свеча 18:10: объём ×1227, но цена уже +118% — это не «начало», а движение
-    sig = token_watch.volume_burst_signal(
-        candles(burst_vol=752_465.0, burst_price=0.015407))
+def test_ignition_ignores_next_candle_below_bar():
+    # 20:10: объём 10 404 (×2,6) при +6,49% — это уже продолжение, не запал
+    sig = token_watch.ignition_signal(candles(tail=JOB_1930_2005 + [(0.004950, 10_404)]))
     assert sig is None
 
 
-def test_volume_burst_ignores_unfinished_candle():
-    # вспышка ещё не закрылась: сравнивать неполный объём с медианой нельзя
-    sig = token_watch.volume_burst_signal(candles(in_progress_vol=5_000_000.0))
+def test_ignition_needs_price_move():
+    # объём ×20, но цена не сдвинулась — это не запал (раньше такое ловили)
+    sig = token_watch.ignition_signal(candles(tail=[(0.003700, 81_000)]))
     assert sig is None
 
 
-def test_volume_burst_below_multiple_is_silent():
-    assert token_watch.volume_burst_signal(candles(burst_vol=6_000.0)) is None
+def test_ignition_ignores_unfinished_candle():
+    sig = token_watch.ignition_signal(candles(in_progress_vol=5_000_000.0))
+    assert sig is None
 
 
-def test_volume_burst_needs_history():
-    assert token_watch.volume_burst_signal(candles(n=5, burst_vol=10_000.0)) is None
+def test_ignition_needs_history():
+    assert token_watch.ignition_signal(candles(n=5, tail=[(0.0040, 20_000)])) is None
 
 
-def test_handle_volume_burst_reports_then_honours_cooldown(monkeypatch):
-    monkeypatch.setattr(token_watch, "fetch_dex", lambda mint: {
-        **dex_data(), "pool_address": "POOL1", "mc": 5_000_000, "liq": 250_000,
-    })
-    monkeypatch.setattr(token_watch, "fetch_5m_candles",
-                        lambda pool: candles(burst_vol=12_582.0, burst_price=0.007490))
-    state = {}
+# ── ТИХИЙ НАБОР ──────────────────────────────────────────────────────────────
+QUIET_TAIL = [
+    (0.003776, 5_452),
+    (0.003771, 3_709),
+    (0.003744, 2_746),
+    (0.003685, 4_060),
+    (0.003998, 6_184),
+    (0.004153, 6_001),   # 30 мин: +11,8% при объёме 1,16× медианы
+]
 
-    msgs = token_watch.handle_volume_burst(token_watch.VOLUME_WATCH[0], state)
-    assert len(msgs) == 1
-    assert "РАННИЙ СИГНАЛ ОБЪЁМА: CLAUDIA" in msgs[0]
-    assert "медианы суток" in msgs[0] and "$0.007490" in msgs[0]
 
-    # повторный тик в пределах кулдауна — тишина
-    assert token_watch.handle_volume_burst(token_watch.VOLUME_WATCH[0], state) == []
-    assert state["volume_watch"][token_watch.VOLUME_WATCH[0]["mint"]]["pool"] == "POOL1"
+def test_quiet_accum_catches_job_pre_pump():
+    sig = token_watch.quiet_accum_signal(
+        candles(flat_price=0.003713, tail=QUIET_TAIL))
+    assert sig is not None
+    assert abs(sig["chg_pct"] - 11.8) < 0.2
+    assert 0.8 <= sig["ratio"] <= 2.5
+
+
+def test_quiet_accum_ignores_volume_spike():
+    # тот же рост, но объём уже 8× медианы — это запал, а не тихий набор
+    tail = [(0.003780, 32_000), (0.003850, 33_000), (0.003920, 31_000),
+            (0.004000, 34_000), (0.004080, 32_000), (0.004160, 35_000)]
+    assert token_watch.quiet_accum_signal(candles(flat_price=0.003713, tail=tail)) is None
+
+
+def test_quiet_accum_needs_move():
+    tail = [(0.003720, 4_000)] * 6
+    assert token_watch.quiet_accum_signal(candles(flat_price=0.003713, tail=tail)) is None
+
+
+# ── АНОМАЛИЯ ─────────────────────────────────────────────────────────────────
+def test_volume_anomaly_reports_dump_as_well_as_pump():
+    # 03.12: требование «плоской цены» снято — слив на объёме теперь виден
+    sig = token_watch.volume_anomaly_signal(candles(tail=[(0.003400, 120_000)]))
+    assert sig is not None
+    assert sig["chg_pct"] < -5
+
+
+def test_volume_anomaly_ignores_fifteen_times():
+    # 15× — ниже порога 20×: на истории CLAUDIA такие свечи шли почти каждый час
+    assert token_watch.volume_anomaly_signal(candles(tail=[(0.003700, 60_000)])) is None
 
 
 def test_x_times_grammar():
@@ -389,26 +437,54 @@ def test_x_times_grammar():
     assert token_watch._x_times(21.6) == "в 22 раза"
 
 
-def test_handle_volume_burst_is_silent_when_source_is_down(monkeypatch):
-    monkeypatch.setattr(token_watch, "fetch_dex", lambda mint: {"ok": False})
+# ── обработчик ───────────────────────────────────────────────────────────────
+def test_handle_volume_alerts_prefers_ignition(monkeypatch):
+    monkeypatch.setattr(token_watch, "fetch_dex", lambda mint: {
+        **dex_data(), "pool_address": "POOL1", "mc": 5_000_000, "liq": 250_000,
+    })
+    monkeypatch.setattr(token_watch, "fetch_5m_candles",
+                        lambda pool: candles(tail=JOB_1930_2005))
     state = {}
-    assert token_watch.handle_volume_burst(token_watch.VOLUME_WATCH[0], state) == []
+    msgs = token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], state)
+    assert len(msgs) == 1
+    assert "ЗАПАЛ: CLAUDIA" in msgs[0]
+    assert "медианы суток" in msgs[0] and "$0.004648" in msgs[0]
+    assert "просадка" in msgs[0]          # честная оговорка про риск
+    # повторный тик в пределах кулдауна — тишина
+    assert token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], state) == []
+    assert state["volume_watch"][token_watch.VOLUME_WATCH[0]["mint"]]["pool"] == "POOL1"
 
 
-def test_main_caps_volume_burst_messages(monkeypatch, tmp_path, capsys):
+def test_handle_volume_alerts_reports_quiet_accum(monkeypatch):
+    monkeypatch.setattr(token_watch, "fetch_dex", lambda mint: {
+        **dex_data(), "pool_address": "POOL2",
+    })
+    monkeypatch.setattr(token_watch, "fetch_5m_candles",
+                        lambda pool: candles(flat_price=0.003713, tail=QUIET_TAIL))
+    msgs = token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], {})
+    assert len(msgs) == 1
+    assert "ТИХИЙ НАБОР: CLAUDIA" in msgs[0]
+    assert "за 30 минут" in msgs[0]
+
+
+def test_handle_volume_alerts_is_silent_when_source_is_down(monkeypatch):
+    monkeypatch.setattr(token_watch, "fetch_dex", lambda mint: {"ok": False})
+    assert token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], {}) == []
+
+
+def test_main_caps_volume_alerts(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(token_watch, "STATE_PATH", tmp_path / "token_watch_state.json")
     monkeypatch.setattr(token_watch, "TOKENS", [])
     monkeypatch.setattr(token_watch, "VOLUME_WATCH", [
-        {"symbol": "T%d" % i, "mint": "mint%d" % i} for i in range(3)
+        {"symbol": "T%d" % i, "mint": "mint%d" % i} for i in range(4)
     ])
     monkeypatch.setattr(token_watch, "fetch_dex", lambda mint: {
         **dex_data(), "pool_address": "POOL-%s" % mint,
     })
     monkeypatch.setattr(token_watch, "fetch_5m_candles",
-                        lambda pool: candles(burst_vol=12_582.0, burst_price=0.007490))
+                        lambda pool: candles(tail=JOB_1930_2005))
 
     assert token_watch.main() == 0
     captured = capsys.readouterr()
-    assert captured.out.count("РАННИЙ СИГНАЛ ОБЪЁМА") == token_watch.VOL_BURST_MAX_PER_RUN == 2
-    assert "отправляю первые 2" in captured.err
-
+    assert captured.out.count("ЗАПАЛ") == token_watch.VOL_ALERTS_MAX_PER_RUN == 3
+    assert "отправляю первые 3" in captured.err
