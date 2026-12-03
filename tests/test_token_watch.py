@@ -588,7 +588,8 @@ def test_farm_signature_flags_bot_ring():
     assert sig["n"] == 300
     assert sig["tps"] > 4.0                 # 300 сделок за 70 секунд
     assert sig["dust_pct"] >= 90.0          # почти всё — пыль
-    assert len(sig["wallets"]) == 76
+    assert sig["wallets_n"] == 76           # и всего 76 кошельков
+    assert sig["tpw"] > 3.5                 # 3,9 сделки на кошелёк
 
 
 def test_farm_signature_ignores_slow_trading():
@@ -603,12 +604,11 @@ def test_farm_signature_ignores_normal_trade_sizes():
     assert sig["flagged"] is False
 
 
-def test_farm_signature_uses_wallet_overlap():
-    same = ["W%03d" % i for i in range(76)]
-    other = ["X%03d" % i for i in range(76)]
-    assert token_watch.farm_signature(ring_trades(), same)["flagged"] is True
-    sig = token_watch.farm_signature(ring_trades(), other)
-    assert sig["overlap_pct"] == 0.0
+def test_farm_signature_ignores_one_trade_per_wallet():
+    # 300 сделок от 300 разных кошельков — это уже похоже на живой рынок
+    sig = token_watch.farm_signature(ring_trades(wallets=300))
+    assert sig["wallets_n"] == 300
+    assert sig["tpw"] == 1.0
     assert sig["flagged"] is False
 
 
@@ -633,7 +633,7 @@ def test_handle_volume_alerts_reports_bot_farm(monkeypatch):
     assert "Не вход" in msgs[0]
     # состояние запомнило кошельков — следующий тик сравнит их
     farm = state["volume_watch"][token_watch.VOLUME_WATCH[0]["mint"]]["farm"]
-    assert farm["n"] == 300 and len(farm["wallets"]) == 76
+    assert farm["n"] == 300 and farm["wallets_n"] == 76 and farm["tpw"] > 3.5
     # повторный тик в пределах 12 ч — тишина
     assert token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], state) == []
 
@@ -670,24 +670,12 @@ def test_farm_check_skips_geckoterminal_when_tempo_is_low(monkeypatch):
     assert calls == []
 
 
-def test_farm_remembers_wallets_across_ticks(monkeypatch):
-    # окно сделок (~70 с) короче тика (5 мин): «те же кошельки» видно только
-    # по накопленному набору, иначе признак повторяемости всегда молчал бы
+def test_farm_alert_shows_wallet_concentration(monkeypatch):
     monkeypatch.setattr(token_watch, "fetch_dex", lambda mint: {
         **dex_data(), "pool_address": "POOL7", "tx5": 900,
     })
     monkeypatch.setattr(token_watch, "fetch_5m_candles", lambda pool: candles())
     monkeypatch.setattr(token_watch, "fetch_pool_trades", lambda pool: ring_trades())
-    state = {}
-    token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], state)
-    ts = state["volume_watch"][token_watch.VOLUME_WATCH[0]["mint"]]
-    assert len(ts["farm"]["seen"]) == 76
-
-    token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], state)
-    assert ts["farm"]["overlap_pct"] == 100.0
-
-    # адреса старше часа забываются
-    ts["farm"]["seen"] = {w: 0.0 for w in ts["farm"]["seen"]}
-    monkeypatch.setattr(token_watch, "fetch_pool_trades", lambda pool: ring_trades(wallets=10))
-    token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], state)
-    assert set(ts["farm"]["seen"]) == {"W%03d" % i for i in range(10)}
+    msgs = token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], {})
+    assert len(msgs) == 1
+    assert "кошельков" in msgs[0] and "сделки на кошелёк" in msgs[0]

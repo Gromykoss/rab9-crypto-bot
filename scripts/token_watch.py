@@ -177,8 +177,7 @@ FARM_MIN_TRADES = 100         # меньше сделок в срезе — ст
 FARM_MIN_TPS = 1.0            # сделок в секунду: живая розница столько не даёт
 FARM_TX_RATE_GATE = 0.8       # темп по DexScreener, ниже — GeckoTerminal не дёргаем
 FARM_DUST_PCT = 60.0          # доля сделок дешевле $1
-FARM_OVERLAP_PCT = 50.0       # повторяемость кошельков от прошлого тика
-FARM_WALLET_TTL_MIN = 60      # «свои» кошельки помним час: окно сделок короче тика
+FARM_TRADES_PER_WALLET = 2.5  # сделок на кошелёк в одном срезе: розница даёт ~1
 FARM_COOLDOWN_MIN = 720       # 12 ч на токен
 FARM_WALLETS_KEEP = 200       # сколько адресов помним для сравнения
 
@@ -806,13 +805,13 @@ def _epoch(iso: str) -> float:
         return 0.0
 
 
-def farm_signature(trades: list, prev_wallets=None) -> dict:
-    """Признаки накрутки объёма: скорость сделок, «пыль» и повторяемость кошельков.
+def farm_signature(trades: list) -> dict:
+    """Признаки накрутки объёма: скорость сделок, «пыль» и кучность кошельков.
 
-    Розница не делает сотни сделок за минуту одними и теми же кошельками и не
-    платит меньше доллара за сделку — это работа бота. Флаг ставится, только
-    когда совпали все три признака; повторяемость проверяется, если есть с чем
-    сравнить (первый тик её не знает — тогда решают скорость и пыль).
+    Розница не делает сотни сделок за минуту, не платит меньше доллара за сделку и
+    не гоняет их по кругу одними и теми же адресами. На MARS (03.12.2026) вышло
+    300 сделок за 70 с, 98 % дешевле $1 и 3,7 сделки на кошелёк в одном срезе.
+    Флаг ставится, только когда совпали все три признака.
     """
     n = len(trades)
     if n < FARM_MIN_TRADES:
@@ -822,14 +821,12 @@ def farm_signature(trades: list, prev_wallets=None) -> dict:
     tps = n / span
     dust_pct = sum(1 for t in trades if t[2] < 1.0) / n * 100.0
     wallets = {t[1] for t in trades}
-    overlap_pct = None
-    if prev_wallets:
-        prev = set(prev_wallets)
-        overlap_pct = len(wallets & prev) / len(wallets) * 100.0 if wallets else 0.0
+    tpw = n / len(wallets) if wallets else 0.0
     flagged = (tps >= FARM_MIN_TPS and dust_pct >= FARM_DUST_PCT
-               and (overlap_pct is None or overlap_pct >= FARM_OVERLAP_PCT))
+               and tpw >= FARM_TRADES_PER_WALLET)
     return {"ok": True, "n": n, "span_s": span, "tps": tps, "dust_pct": dust_pct,
-            "overlap_pct": overlap_pct, "wallets": sorted(wallets)[:FARM_WALLETS_KEEP],
+            "wallets_n": len(wallets), "tpw": tpw,
+            "wallets": sorted(wallets)[:FARM_WALLETS_KEEP],
             "flagged": flagged}
 
 
@@ -948,39 +945,25 @@ def handle_volume_alerts(cfg: dict, state: dict) -> list:
     # когда темп уже не ниже порога фермы. Иначе контур молчал бы на лимите.
     farm_rate = _f(dex.get("tx5")) / 300.0
     farm = {}
-    prev_farm = ts.get("farm") or {}
     if farm_rate >= FARM_TX_RATE_GATE:
-        farm = farm_signature(fetch_pool_trades(pool), (prev_farm.get("seen") or {}))
+        farm = farm_signature(fetch_pool_trades(pool))
     if farm.get("ok"):
-        # Окно сделок (~70 с) короче тика (5 мин), поэтому «те же кошельки» считаем
-        # по накопленному набору за час, а не по одному прошлому срезу.
-        now_ts = time.time()
-        seen = {w: t for w, t in (prev_farm.get("seen") or {}).items()
-                if now_ts - t <= FARM_WALLET_TTL_MIN * 60}
-        for wallet in farm["wallets"]:
-            seen[wallet] = now_ts
-        if len(seen) > FARM_WALLETS_KEEP:
-            seen = dict(sorted(seen.items(), key=lambda kv: kv[1], reverse=True)[:FARM_WALLETS_KEEP])
         ts["farm"] = {"t": now_bk().isoformat(), "n": farm["n"],
                       "tps": round(farm["tps"], 2), "dust_pct": round(farm["dust_pct"], 1),
-                      "overlap_pct": (round(farm["overlap_pct"], 1)
-                                      if farm["overlap_pct"] is not None else None),
-                      "wallets": farm["wallets"], "seen": seen}
+                      "wallets_n": farm["wallets_n"], "tpw": round(farm["tpw"], 2),
+                      "wallets": farm["wallets"]}
         if farm["flagged"] and can_alert(ts, "farm", FARM_COOLDOWN_MIN):
             mark_alert(ts, "farm")
-            overlap_line = ("🔁 %.0f%% кошельков уже встречались в этом пуле за последний час\n"
-                            % farm["overlap_pct"]
-                            if farm["overlap_pct"] is not None else "")
             lead.append(
                 "🤖 БОТ-ФЕРМА: %s\n"
                 "📊 %d сделок за %.0f с — %.1f в секунду\n"
-                "💸 %.0f%% сделок дешевле $1, кошельков в срезе: %d\n"
-                "%s"
+                "💸 %.0f%% сделок дешевле $1\n"
+                "🔁 %d кошельков, %.1f сделки на кошелёк — гоняют по кругу\n"
                 "📌 Это накрутка объёма: цена может двигаться на пустом месте. Не вход.\n"
                 "%s"
                 "%s"
                 % (cfg["symbol"], farm["n"], farm["span_s"], farm["tps"],
-                   farm["dust_pct"], len(farm["wallets"]), overlap_line, money, link))
+                   farm["dust_pct"], farm["wallets_n"], farm["tpw"], money, link))
 
     # Свечи нужны только сигналам разгона; бот-ферма проверяется выше и без них.
     candles = fetch_5m_candles(pool)
