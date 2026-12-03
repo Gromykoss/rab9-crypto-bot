@@ -138,7 +138,7 @@ GT_OHLCV_5M = ("https://api.geckoterminal.com/api/v2/networks/solana/pools/"
 # Последние сделки пула — до 300 записей. Нужны для детектора накрутки объёма.
 GT_TRADES = "https://api.geckoterminal.com/api/v2/networks/solana/pools/%s/trades"
 GT_MIN_GAP_S = 2.5            # пауза между запросами к GeckoTerminal (лимит витрины)
-GT_429_PAUSE_S = 8.0          # пауза перед повтором после 429
+GT_429_PAUSE_S = 20.0         # пауза перед повтором после 429 (лимит витрины жёсткий)
 _GT_LAST = [0.0]              # время последнего запроса к GeckoTerminal
 # Запал: объём резко выше обычного И цена уже пошла. Порог = max(VOL_IGNITE_X ×
 # медианы, VOL_IGNITE_P95_K × p95) — калибровка по самому токену: у ликвидного
