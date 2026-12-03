@@ -498,3 +498,15 @@ def test_main_caps_volume_alerts(monkeypatch, tmp_path, capsys):
     captured = capsys.readouterr()
     assert captured.out.count("ЗАПАЛ") == token_watch.VOL_ALERTS_MAX_PER_RUN == 3
     assert "отправляю первые 3" in captured.err
+
+# ── возраст токена: молодому не верим про «средний час» ─────────────────────
+def test_history_age_reads_pool_creation_time():
+    import time as _time
+    now_ms = int(_time.time() * 1000)
+    fresh = {"created_ms": now_ms - 45 * 60 * 1000}          # 45 минут
+    old = {"created_ms": now_ms - 3 * 24 * 3600 * 1000}      # 3 суток
+    age_fresh = token_watch._age_h(fresh)
+    age_old = token_watch._age_h(old)
+    assert age_fresh is not None and age_fresh < token_watch.MIN_HISTORY_H
+    assert age_old is not None and age_old > token_watch.MIN_HISTORY_H
+    assert token_watch._age_h({}) is None                    # биржа не сказала — не блокируем

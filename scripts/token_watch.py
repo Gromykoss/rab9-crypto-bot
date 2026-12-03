@@ -90,6 +90,17 @@ TOKENS = [
                    "капитализация $6,1 млн; на CoinGecko (dogwifjob). Взят в наблюдение после "
                    "двух дневных рывков: 01.12 +85%, 02.12 +84% (0,0018 → 0,0063)",
     },
+    {
+        "symbol": "MARS",
+        "mint": "DunRxusqQj6xrqyaTEQ55hPVNPxpzYVobpGU5JFYpump",
+        "note": "MarsCoin (marscoinmeme.site, X @MarsCoinMemeSOL), запуск 03.12 ~04:00 UTC",
+        "history": "03.12 (по указанию владельца «mars»): 45 минут от роду, капитализация $712 тыс., "
+                   "ликвидность $62,9 тыс. (LP 100% залочен, pump AMM), объём $1,71 млн, "
+                   "27 840 сделок (17 028 покупок / 10 812 продаж), 4 644 холдера, топ-10 17,8% "
+                   "(шесть кошельков по ~1,8% — равномерная раздача, похоже на пачку ранних), "
+                   "создатель с нулевым балансом, RugCheck 1/100 — права mint/freeze отозваны, "
+                   "инсайдерских сетей не найдено. Токен молодой: наблюдать, не входить",
+    },
 ]
 
 # ── пороги и тайминги ────────────────────────────────────────────────────────
@@ -97,6 +108,7 @@ PRICE_FAST_PCT = 15.0      # движение за ≤1ч
 PRICE_DAY_PCT = 50.0       # движение за 24ч
 LIQ_DROP_PCT = 15.0        # слив ликвидности за сутки
 VOL_SPIKE_X = 5.0          # объём за час против среднего часового
+MIN_HISTORY_H = 6.0        # моложе — «средний час за сутки» ещё не статистика
 SELL_RATIO = 0.5           # покупок/продаж за сутки ниже — продажи доминируют
 SELL_MIN_VOL = 500_000.0   # ...но сообщаем только при таком объёме за сутки
 SUPPLY_CHANGE_PCT = 0.5    # сжигание/допечатка саплая
@@ -118,6 +130,7 @@ VOLUME_WATCH = [
     {"symbol": "CLAUDIA", "mint": "2j5SaS7xy776qCBpyPQbZjyQSAtKiFgrwjfErthnW2ZM"},
     {"symbol": "BURNIE", "mint": "CGEDT9QZDvvH5GmVkWJH2BXiMJqMJySC9ihWyr7Spump"},
     {"symbol": "JOB", "mint": "9Pq7aLAbhDG2tTnS22cm6kuysZVcZpLFE368HWuypump"},
+    {"symbol": "MARS", "mint": "DunRxusqQj6xrqyaTEQ55hPVNPxpzYVobpGU5JFYpump"},
 ]
 GT_OHLCV_5M = ("https://api.geckoterminal.com/api/v2/networks/solana/pools/"
                "%s/ohlcv/minute?limit=300&aggregate=5")
@@ -268,6 +281,10 @@ def fetch_dex(mint: str) -> dict:
             "liq": sum(_liq_of(p) for p in base),
             "vol24": sum(_f((p.get("volume") or {}).get("h24")) for p in base),
             "vol1h": sum(_f((p.get("volume") or {}).get("h1")) for p in base),
+            # возраст главных пар: у молодого токена «средний час за сутки» считается
+            # по первым минутам и даёт фиктивные всплески (MARS 03.12: ×24 на 45-й минуте)
+            "created_ms": min([_f(p.get("pairCreatedAt")) for p in base
+                               if p.get("pairCreatedAt")] or [0]),
             "chg_1h": _f((best.get("priceChange") or {}).get("h1")),
             "chg_24h": _f((best.get("priceChange") or {}).get("h24")),
             "buys": buys, "sells": sells, "ratio": ratio,
@@ -293,6 +310,14 @@ def fetch_dex(mint: str) -> dict:
     except Exception:  # noqa: BLE001 — DexScreener недоступен: тишина, не спамим
         pass
     return out
+
+
+def _age_h(dex: dict) -> float | None:
+    """Возраст главных пар пула в часах (None — биржа не сказала)."""
+    created_ms = _f(dex.get("created_ms"))
+    if not created_ms:
+        return None
+    return ((time.time() * 1000.0) - created_ms) / 3_600_000.0
 
 
 def fetch_supply(mint: str):
@@ -576,7 +601,8 @@ def handle_token(cfg: dict, state: dict) -> list:
             mark_alert(ts, "liq")
 
     # 3. всплеск объёма
-    if can_alert(ts, "vol") and vol24 > 0:
+    age_h = _age_h(dex)
+    if can_alert(ts, "vol") and vol24 > 0 and (age_h is None or age_h >= MIN_HISTORY_H):
         avg_h = vol24 / 24.0
         if avg_h > 0 and _f(dex.get("vol1h")) >= VOL_SPIKE_X * avg_h:
             msgs.append(
