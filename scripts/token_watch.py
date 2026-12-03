@@ -901,9 +901,6 @@ def handle_volume_alerts(cfg: dict, state: dict) -> list:
     if not pool:
         return []
     ts["pool"] = pool
-    candles = fetch_5m_candles(pool)
-    if not candles:
-        return []
     stamp = now_bk().strftime("%d.%m %H:%M")
     money = "💰 Капитализация: %s | Ликвидность: %s | Объём 24ч: %s\n" % (
         fu(dex.get("mc")), fu(dex.get("liq")), fu(dex.get("vol24")))
@@ -932,6 +929,11 @@ def handle_volume_alerts(cfg: dict, state: dict) -> list:
                 "%s"
                 % (cfg["symbol"], farm["n"], farm["span_s"], farm["tps"],
                    farm["dust_pct"], len(farm["wallets"]), overlap_line, money, link))
+
+    # Свечи нужны только сигналам разгона; бот-ферма проверяется выше и без них.
+    candles = fetch_5m_candles(pool)
+    if not candles:
+        return lead
 
     ign = ignition_signal(candles)
     if ign and can_alert(ts, "ignite", VOL_IGNITE_COOLDOWN_MIN):

@@ -644,3 +644,14 @@ def test_handle_volume_alerts_is_silent_without_trade_data(monkeypatch):
     monkeypatch.setattr(token_watch, "fetch_5m_candles", lambda pool: candles())
     monkeypatch.setattr(token_watch, "fetch_pool_trades", lambda pool: [])
     assert token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], {}) == []
+
+
+def test_farm_alert_does_not_depend_on_candles(monkeypatch):
+    # GeckoTerminal может отдать сделки, но не свечи: ферму всё равно показываем
+    monkeypatch.setattr(token_watch, "fetch_dex", lambda mint: {
+        **dex_data(), "pool_address": "POOL5",
+    })
+    monkeypatch.setattr(token_watch, "fetch_5m_candles", lambda pool: [])
+    monkeypatch.setattr(token_watch, "fetch_pool_trades", lambda pool: ring_trades())
+    msgs = token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], {})
+    assert len(msgs) == 1 and "БОТ-ФЕРМА" in msgs[0]
