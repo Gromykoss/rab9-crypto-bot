@@ -182,6 +182,8 @@ def prune_seen(seen: dict, now: datetime) -> dict:
 DEX_PAIR_URL = "https://api.dexscreener.com/latest/dex/pairs/solana/%s"
 MC_TTL_H = 2.0                   # кэш капы для новых пулов
 MC_CACHE_KEEP = 300              # записей кэша в журнале
+PENDING_TTL_H = 2.0              # сколько держим находку, не показанную из-за кулдауна
+PENDING_MAX = 10                 # сколько отложенных записей храним
 
 
 def resolve_mc(pool: str, state: dict) -> float:
@@ -339,18 +341,35 @@ def main() -> int:
         uniq.setdefault(row["pool"], row)
     rows = rank_rows(list(uniq.values()))
 
+    # Отложенные с прошлого тика (кулдаун не должен съедать находку): подмешиваем
+    # их к текущим и показываем один раз, когда пауза кончилась.
+    pending = []
+    for item in (state.get("pending") or []):
+        ts = parse_ts(item.get("ts"))
+        row = item.get("row") or {}
+        if not ts or (now - ts) > timedelta(hours=PENDING_TTL_H):
+            continue
+        if row.get("pool") and row["pool"] not in seen:
+            pending.append(row)
+    if pending:
+        have = {r["pool"] for r in rows}
+        rows = rank_rows(pending + [r for r in rows if r["pool"] not in have])
+
     out: list = []
     if rows and cooldown_ok(state, now):
         picked = pick_digest(rows)
         for row in picked:
             seen[row["pool"]] = now.isoformat()
         state["last_digest"] = now.isoformat()
+        state["pending"] = []
         out.append(format_digest(picked))
     elif rows:
+        # Кулдаун — пауза, а не отказ: держим записи до следующего тика, иначе
+        # находка, попавшая в «тихую» минуту, теряется навсегда (03.12 04:00:
+        # Jellykit и Warren нашлись, но были списаны и в чат не ушли).
+        state["pending"] = [{"ts": now.isoformat(), "row": r} for r in rows[:PENDING_MAX]]
         print("новых записей %d, но кулдаун %d мин — молчу" % (len(rows), DIGEST_COOLDOWN_MIN),
               file=sys.stderr)
-        for row in rows[:MAX_ITEMS]:
-            seen[row["pool"]] = now.isoformat()   # не копим к следующему тику
 
     state["seen"] = dict(sorted(seen.items(), key=lambda kv: kv[1])[-SEEN_KEEP:])
     mc_cache = state.get("mc_cache") or {}

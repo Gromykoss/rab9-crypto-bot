@@ -230,7 +230,18 @@ def test_main_respects_hourly_cooldown_but_remembers_new_pools(monkeypatch, tmp_
     assert captured.out == ""
     assert "кулдаун" in captured.err
     saved = json.loads(state_path.read_text(encoding="utf-8"))
-    assert "pool2" in saved["seen"]      # не вернёмся к нему через час
+    # находка не списана, а отложена: уйдёт следующим тиком, когда пауза кончится
+    assert "pool2" not in saved["seen"]
+    assert [item["row"]["pool"] for item in saved["pending"]] == ["pool2"]
+    # и уходит ровно один раз: на следующем тике кулдаун уже истёк
+    state_path.write_text(json.dumps({"seen": saved["seen"], "pending": saved["pending"],
+                                      "last_digest": (now - timedelta(minutes=61)).isoformat()}),
+                          encoding="utf-8")
+    assert dtw.main() == 0
+    sent = capsys.readouterr().out
+    assert "NEW" in sent
+    saved2 = json.loads(state_path.read_text(encoding="utf-8"))
+    assert saved2["pending"] == [] and "pool2" in saved2["seen"]
 
 
 def test_main_is_silent_when_venues_are_down(monkeypatch, tmp_path, capsys):
@@ -313,3 +324,27 @@ def test_new_pool_cap_unknown_stays_hidden(monkeypatch):
     monkeypatch.setattr(dtw, "_get_json", boom)
     rows = [_new_pool_row("poolunknown")]
     assert dtw.collect(rows, dtw.accept_new, {}, "новый пул", {}) == []
+
+# ── кулдаун не съедает находки ───────────────────────────────────────────────
+def test_cooldown_keeps_findings_for_next_tick(monkeypatch, tmp_path):
+    import json as _json
+    now = datetime.now(timezone.utc)
+    state_file = tmp_path / "state.json"
+    state_file.write_text(_json.dumps({"last_digest": (now - timedelta(minutes=10)).isoformat()}),
+                          encoding="utf-8")
+    entry = gt("AAA / SOL", "poolcool")
+
+    def fake_json(url, timeout=25):
+        return {"data": [entry] if "trending" in url else []}
+
+    monkeypatch.setattr(dtw, "_get_json", fake_json)
+    monkeypatch.setattr(dtw, "STATE_PATH", state_file)
+
+    import io, contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        assert dtw.main() == 0
+    assert buf.getvalue() == ""                      # в чат ничего не ушло
+    saved = _json.loads(state_file.read_text(encoding="utf-8"))
+    assert "poolcool" not in (saved.get("seen") or {})   # находка не списана
+    assert saved["pending"][0]["row"]["pool"] == "poolcool"   # а отложена
