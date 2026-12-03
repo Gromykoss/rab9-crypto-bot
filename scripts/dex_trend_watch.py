@@ -184,6 +184,7 @@ MC_TTL_H = 2.0                   # кэш капы для новых пулов
 MC_CACHE_KEEP = 300              # записей кэша в журнале
 PENDING_TTL_H = 2.0              # сколько держим находку, не показанную из-за кулдауна
 PENDING_MAX = 10                 # сколько отложенных записей храним
+DIGEST_COOLDOWN_GRACE_S = 60     # допуск к кулдауну: крон не стартует секунда-в-секунду
 
 
 def resolve_mc(pool: str, state: dict) -> float:
@@ -317,7 +318,11 @@ def cooldown_ok(state: dict, now: datetime) -> bool:
     last = parse_ts(state.get("last_digest"))
     if last is None:
         return True
-    return (now - last) >= timedelta(minutes=DIGEST_COOLDOWN_MIN)
+    # Допуск 60 с: крон стартует на секунды раньше/позже, и без него тик, до которого
+    # ровно час «не дотянул» на 0,01 с, переносит сводку на следующие 15 минут
+    # (03.12: 04:30:22.774 против 03:30:22.780 — разница 59 мин 59,99 с).
+    grace = timedelta(seconds=DIGEST_COOLDOWN_GRACE_S)
+    return (now - last) >= timedelta(minutes=DIGEST_COOLDOWN_MIN) - grace
 
 
 def main() -> int:

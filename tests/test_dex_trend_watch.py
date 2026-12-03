@@ -348,3 +348,9 @@ def test_cooldown_keeps_findings_for_next_tick(monkeypatch, tmp_path):
     saved = _json.loads(state_file.read_text(encoding="utf-8"))
     assert "poolcool" not in (saved.get("seen") or {})   # находка не списана
     assert saved["pending"][0]["row"]["pool"] == "poolcool"   # а отложена
+
+def test_cooldown_tolerates_cron_second_drift():
+    now = datetime.now(timezone.utc)
+    # крон стартовал на полминуты раньше «ровного часа» — это не повод ждать ещё 15 мин
+    assert dtw.cooldown_ok({"last_digest": (now - timedelta(minutes=59, seconds=30)).isoformat()}, now)
+    assert not dtw.cooldown_ok({"last_digest": (now - timedelta(minutes=58)).isoformat()}, now)
