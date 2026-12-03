@@ -171,6 +171,7 @@ SNAPSHOT_KEEP = 600           # ~50 ч истории при тике раз в 
 # $1, боты держат 0 токенов. Пороги — по этому замеру с запасом вниз.
 FARM_MIN_TRADES = 100         # меньше сделок в срезе — статистики нет
 FARM_MIN_TPS = 1.0            # сделок в секунду: живая розница столько не даёт
+FARM_TX_RATE_GATE = 0.8       # темп по DexScreener, ниже — GeckoTerminal не дёргаем
 FARM_DUST_PCT = 60.0          # доля сделок дешевле $1
 FARM_OVERLAP_PCT = 50.0       # повторяемость кошельков от прошлого тика
 FARM_COOLDOWN_MIN = 720       # 12 ч на токен
@@ -283,6 +284,10 @@ def fetch_dex(mint: str) -> dict:
         txns = (best.get("txns") or {}).get("h24") or {}
         buys, sells = txns.get("buys"), txns.get("sells")
         ratio = round(_f(buys) / _f(sells), 2) if _f(sells) > 0 else None
+        # сделки за 5 минут — дешёвый предфильтр для детектора бот-фермы:
+        # GeckoTerminal (сделки поштучно) дёргаем только если темп уже подозрительный
+        tx5m = (best.get("txns") or {}).get("m5") or {}
+        tx5 = _f(tx5m.get("buys")) + _f(tx5m.get("sells"))
         exotic_sorted = sorted(exotic, key=_liq_of, reverse=True)
         top = exotic_sorted[0] if exotic_sorted else None
         out.update({
@@ -300,6 +305,7 @@ def fetch_dex(mint: str) -> dict:
             "chg_1h": _f((best.get("priceChange") or {}).get("h1")),
             "chg_24h": _f((best.get("priceChange") or {}).get("h24")),
             "buys": buys, "sells": sells, "ratio": ratio,
+            "tx5": tx5,
             "pairs": len(pairs),
             "clean_pairs": len(base),
             "exotic_pairs": len(exotic),
@@ -908,7 +914,13 @@ def handle_volume_alerts(cfg: dict, state: dict) -> list:
 
     # Бот-ферма: накрутка объёма и счётчика сделок (разбор MARS 03.12.2026).
     lead = []
-    farm = farm_signature(fetch_pool_trades(pool), (ts.get("farm") or {}).get("wallets"))
+    # Темп сделок из DexScreener — бесплатный предфильтр: у GeckoTerminal жёсткий
+    # лимит (429 после 2–3 запросов подряд), поэтому поштучные сделки тянем только
+    # когда темп уже не ниже порога фермы. Иначе контур молчал бы на лимите.
+    farm_rate = _f(dex.get("tx5")) / 300.0
+    farm = {}
+    if farm_rate >= FARM_TX_RATE_GATE:
+        farm = farm_signature(fetch_pool_trades(pool), (ts.get("farm") or {}).get("wallets"))
     if farm.get("ok"):
         ts["farm"] = {"t": now_bk().isoformat(), "n": farm["n"],
                       "tps": round(farm["tps"], 2), "dust_pct": round(farm["dust_pct"], 1),

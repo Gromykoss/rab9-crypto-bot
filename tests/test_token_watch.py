@@ -22,6 +22,7 @@ def dex_data(chg_24h=0.0, ratio=1.0):
         "chg_24h": chg_24h,
         "buys": 10,
         "sells": 10,
+        "tx5": 0,
         "ratio": ratio,
         "pairs": 1,
         "dexes": 1,
@@ -618,7 +619,7 @@ def test_farm_signature_needs_enough_trades():
 
 def test_handle_volume_alerts_reports_bot_farm(monkeypatch):
     monkeypatch.setattr(token_watch, "fetch_dex", lambda mint: {
-        **dex_data(), "pool_address": "POOL3",
+        **dex_data(), "pool_address": "POOL3", "tx5": 900,   # 3 сделки/с — повод проверить
     })
     monkeypatch.setattr(token_watch, "fetch_5m_candles", lambda pool: candles())
     monkeypatch.setattr(token_watch, "fetch_pool_trades", lambda pool: ring_trades())
@@ -639,7 +640,7 @@ def test_handle_volume_alerts_reports_bot_farm(monkeypatch):
 
 def test_handle_volume_alerts_is_silent_without_trade_data(monkeypatch):
     monkeypatch.setattr(token_watch, "fetch_dex", lambda mint: {
-        **dex_data(), "pool_address": "POOL4",
+        **dex_data(), "pool_address": "POOL4", "tx5": 900,
     })
     monkeypatch.setattr(token_watch, "fetch_5m_candles", lambda pool: candles())
     monkeypatch.setattr(token_watch, "fetch_pool_trades", lambda pool: [])
@@ -649,9 +650,21 @@ def test_handle_volume_alerts_is_silent_without_trade_data(monkeypatch):
 def test_farm_alert_does_not_depend_on_candles(monkeypatch):
     # GeckoTerminal может отдать сделки, но не свечи: ферму всё равно показываем
     monkeypatch.setattr(token_watch, "fetch_dex", lambda mint: {
-        **dex_data(), "pool_address": "POOL5",
+        **dex_data(), "pool_address": "POOL5", "tx5": 900,
     })
     monkeypatch.setattr(token_watch, "fetch_5m_candles", lambda pool: [])
     monkeypatch.setattr(token_watch, "fetch_pool_trades", lambda pool: ring_trades())
     msgs = token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], {})
     assert len(msgs) == 1 and "БОТ-ФЕРМА" in msgs[0]
+
+
+def test_farm_check_skips_geckoterminal_when_tempo_is_low(monkeypatch):
+    # 30 сделок за 5 минут = 0,1/с — фермы быть не может, лишний запрос не нужен
+    calls = []
+    monkeypatch.setattr(token_watch, "fetch_dex", lambda mint: {
+        **dex_data(), "pool_address": "POOL6", "tx5": 30,
+    })
+    monkeypatch.setattr(token_watch, "fetch_5m_candles", lambda pool: candles())
+    monkeypatch.setattr(token_watch, "fetch_pool_trades", lambda pool: calls.append(pool) or [])
+    assert token_watch.handle_volume_alerts(token_watch.VOLUME_WATCH[0], {}) == []
+    assert calls == []
