@@ -64,6 +64,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -136,6 +137,9 @@ GT_OHLCV_5M = ("https://api.geckoterminal.com/api/v2/networks/solana/pools/"
                "%s/ohlcv/minute?limit=300&aggregate=5")
 # Последние сделки пула — до 300 записей. Нужны для детектора накрутки объёма.
 GT_TRADES = "https://api.geckoterminal.com/api/v2/networks/solana/pools/%s/trades"
+GT_MIN_GAP_S = 2.5            # пауза между запросами к GeckoTerminal (лимит витрины)
+GT_429_PAUSE_S = 8.0          # пауза перед повтором после 429
+_GT_LAST = [0.0]              # время последнего запроса к GeckoTerminal
 # Запал: объём резко выше обычного И цена уже пошла. Порог = max(VOL_IGNITE_X ×
 # медианы, VOL_IGNITE_P95_K × p95) — калибровка по самому токену: у ликвидного
 # CLAUDIA медиана шумит сильнее, поэтому абсолютный ×3 там давал бы вдвое больше
@@ -188,6 +192,30 @@ def _get_json(url, timeout=20):
     req = urllib.request.Request(url, headers=DEX_HEADERS)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def _gt_json(url, timeout=20):
+    """Запрос к GeckoTerminal с паузой между вызовами.
+
+    У витрины жёсткий лимит: серия из 4–5 запросов подряд уже даёт 429 (проверено
+    03.12: 08:20 и 08:25 — четвёртый токен оставался без свечей). Держим паузу
+    GT_MIN_GAP_S между запросами и один раз повторяем после 429.
+    """
+    gap = GT_MIN_GAP_S - (time.time() - _GT_LAST[0])
+    if gap > 0:
+        time.sleep(gap)
+    try:
+        for attempt in range(2):
+            try:
+                return _get_json(url, timeout)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429 and attempt == 0:
+                    time.sleep(GT_429_PAUSE_S)
+                    continue
+                raise
+    finally:
+        _GT_LAST[0] = time.time()
+    return {}
 
 
 def rpc(method, params, attempts=4):
@@ -735,7 +763,7 @@ def fetch_5m_candles(pool: str) -> list:
     в volume_burst_signal, чтобы не сравнивать неполный объём с медианой суток.
     """
     try:
-        data = _get_json(GT_OHLCV_5M % pool)
+        data = _gt_json(GT_OHLCV_5M % pool)
         raw = ((data.get("data") or {}).get("attributes") or {}).get("ohlcv_list") or []
     except Exception:  # noqa: BLE001 — витрина недоступна: тишина
         return []
@@ -756,7 +784,7 @@ def fetch_pool_trades(pool: str) -> list:
     скорость и «пыль» бот-фермы. Витрина недоступна — пустой список, тишина.
     """
     try:
-        data = _get_json(GT_TRADES % pool)
+        data = _gt_json(GT_TRADES % pool)
     except Exception:  # noqa: BLE001 — витрина недоступна: тишина
         return []
     out = []
